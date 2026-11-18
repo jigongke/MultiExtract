@@ -53,10 +53,12 @@ except Exception:
 
 from tkinter import ttk, filedialog, messagebox
 
+from modern_ui import Workspace, apply_style
+
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.2"
+APP_VERSION = "3.5.3"
 APP_TITLE = f"多层解压工具 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -680,6 +682,9 @@ class EngineManager:
             p = self._find(key, names)
             if p:
                 self.found[key] = p
+        bundled = Path(getattr(sys, '_MEIPASS', self.exe_dir)) / '7zip' / '7z.exe'
+        if '7zip' not in self.found and bundled.is_file():
+            self.found['7zip'] = str(bundled)
         if self.manual and os.path.isfile(self.manual):
             try:
                 self._register_manual(self.manual)
@@ -1380,11 +1385,11 @@ def contrast_text(bg):
 THEMES = {
     'light': {
         'name': '浅色',
-        'base': '#f2f4f8', 'panel': '#ffffff', 'fg': '#1f2933', 'muted': '#6b7280',
-        'entry_bg': '#ffffff', 'entry_fg': '#111827', 'accent': '#2f6fd0',
-        'accent_fg': '#ffffff', 'border': '#ccd4e0', 'button_bg': '#e8eef7',
-        'log_bg': '#ffffff', 'log_fg': '#1f2933', 'select_bg': '#cfe0ff',
-        'select_fg': '#10233d', 'progress': '#4caf50', 'file_progress': '#2196f3',
+        'base': '#f9faf6', 'panel': '#eef1eb', 'fg': '#1f2b25', 'muted': '#52635a',
+        'entry_bg': '#ffffff', 'entry_fg': '#1f2b25', 'accent': '#1c5847',
+        'accent_fg': '#ffffff', 'border': '#d8e0d7', 'button_bg': '#e8ede6',
+        'log_bg': '#ffffff', 'log_fg': '#1f2b25', 'select_bg': '#d9ece1',
+        'select_fg': '#174d3b', 'progress': '#25755c', 'file_progress': '#4c8e79',
     },
     'dark': {
         'name': '深色',
@@ -2748,7 +2753,7 @@ class ScrollBody(ttk.Frame):
         self._sync()
 
     # ---------- 滚轮 ----------
-    def bind_wheel(self):
+    def bind_wheel(self, target=None):
         skip = ('Text', 'Canvas', 'Listbox', 'TCombobox', 'Combobox')
 
         def _wheel(ev):
@@ -2784,7 +2789,7 @@ class ScrollBody(ttk.Frame):
                 walk(child)
 
         try:
-            walk(self.inner)
+            walk(target if target is not None else self.inner)
         except Exception:
             pass
         return True
@@ -3281,6 +3286,10 @@ class MainApp:
         self._last_size = (0, 0)
         self.settings_window = None
         self.engine_picker = None
+        self.workspace = None
+        self._workspace_history = {}
+        self._workspace_results = {}
+        self._active_source = None
 
         self.logq = queue.Queue()
         self.done_ev = threading.Event()
@@ -3727,6 +3736,7 @@ class MainApp:
         """把当前主题 / 字体 / 背景图应用到全部控件"""
         ap = self.appearance
         ap.apply_theme()
+        apply_style(self)
         pal = ap.palette()
         # 日志文本框（经典 Tk 控件，需要单独上色）
         try:
@@ -3913,8 +3923,8 @@ class MainApp:
 
     def _mode_toggle_text(self):
         if self.layout_mode == 'compact':
-            return '\U0001F5A5\uFE0F \u5C55\u5F00\u53CC\u680F\u5DE5\u4F5C\u53F0'
-        return '\U0001F5D7 \u5207\u5230\u8FF7\u4F60\u60AC\u6D6E\u8231'
+            return '打开工作区'
+        return '迷你模式'
 
     # ---------------- 布局调度 ----------------
     def _build_ui(self):
@@ -3948,15 +3958,12 @@ class MainApp:
         self._drawer_log = None
         self._body_scroll = None
         self._steps_host = None
-        self._header_narrow = None
-        self._fa = None
-        self._exit_btn = None
-        self._fa_narrow = None
 
+        self.workspace = None
         if self.layout_mode == 'compact':
             self._build_compact()
         else:
-            self._build_workbench()
+            self.workspace = Workspace(self, ScrollBody, FitLabel, LAYER_CHOICES, open_folder)
 
         self._apply_mode_geometry()
         self._refresh_engine_label()
@@ -4116,250 +4123,6 @@ class MainApp:
         # 状态标签由各布局自行创建并持有（self.engine_state_label），
         # 这里不再重复创建，避免 compact 模式下出现两个引擎状态标签。
         return row
-    # ---------------- 模式 A：极客双栏工作台 ----------------
-    def _build_workbench(self):
-        top = ttk.Frame(self.root, padding=10)
-        top.pack(fill='both', expand=True, padx=12, pady=12)
-        self.top = top
-
-        # ===== 顶部全局工具栏（两行：标题+按钮 / 引擎状态）=====
-        header = ttk.Frame(top)
-        header.pack(fill='x', pady=(0, 8))
-
-        h1 = ttk.Frame(header)
-        h1.pack(fill='x')
-        self._h1 = h1
-        self._title_lbl = ttk.Label(
-            h1, text=f'\U0001F4E6 \u591A\u5C42\u89E3\u538B\u5DE5\u4F5C\u53F0 v{APP_VERSION}',
-            style='Title.TLabel')
-        self._title_lbl.pack(side='left')
-
-        # 按钮条：窄窗时整体下移一行，绝不把标题挤没
-        self._hbtns = ttk.Frame(h1)
-        self._hbtns.pack(side='right')
-        ttk.Button(self._hbtns, text=self._mode_toggle_text(),
-                   command=self.toggle_layout_mode).pack(side='right', padx=3)
-        ttk.Button(self._hbtns, text='\u2753 \u9519\u8BEF\u7801/FAQ',
-                   command=self._show_error_help).pack(side='right', padx=3)
-        ttk.Button(self._hbtns, text='\U0001F3A8 \u8BBE\u7F6E',
-                   command=self.open_settings).pack(side='right', padx=3)
-        ttk.Button(self._hbtns, text='\U0001F527 \u9009\u62E9\u5F15\u64CE...',
-                   command=self.open_engine_picker).pack(side='right', padx=3)
-
-        # 引擎状态单独一行，超宽自动省略，不再和按钮抢宽度
-        self.engine_state_label = FitLabel(header, var=self.engine_state,
-                                           chars=24, style='Hint.TLabel')
-        self.engine_state_label.pack(fill='x', pady=(3, 0))
-
-        ttk.Separator(top, orient='horizontal').pack(fill='x', pady=(0, 8))
-
-        # ===== 主内容区：整页可滚动 + 双栏 / 堆叠自适应 =====
-        body_scroll = ScrollBody(top, bg=self._theme_bg())
-        body_scroll.pack(fill='both', expand=True)
-        self._body_scroll = body_scroll
-
-        body = ttk.Frame(body_scroll.inner)
-        body.pack(fill='both', expand=True)
-        body.columnconfigure(0, weight=5)
-        body.columnconfigure(1, weight=7)
-        body.rowconfigure(0, weight=1)
-        body.columnconfigure(0, minsize=260)
-        body.columnconfigure(1, minsize=280)
-        self._wb_body = body
-
-        left = ttk.Frame(body)
-        left.grid(row=0, column=0, sticky='nsew')
-        left.columnconfigure(0, weight=1)
-        right = ttk.Frame(body)
-        right.grid(row=0, column=1, sticky='nsew', padx=(12, 0))
-        right.columnconfigure(0, weight=1)
-        self._wb_left = left
-        self._wb_right = right
-        self._wb_stacked = False
-        self._header_narrow = None
-
-        # ---------- 左栏 ----------
-        left.rowconfigure(1, weight=1)
-
-        # 01 源文件与输出净化策略
-        f01 = ttk.LabelFrame(left, text='01 / \u6E90\u6587\u4EF6\u4E0E\u8F93\u51FA\u51C0\u5316\u7B56\u7565',
-                             padding=8)
-        f01.grid(row=0, column=0, sticky='ew', pady=(0, 6))
-        f01.columnconfigure(0, weight=1)
-
-        # 目标文件
-        row = ttk.Frame(f01)
-        row.pack(fill='x')
-        ttk.Label(row, text='\u76EE\u6807\u6587\u4EF6', width=8,
-                  style='Hint.TLabel').pack(side='left')
-        ttk.Entry(row, textvariable=self.file_var, width=14).pack(side='left', fill='x',
-                                                                  expand=True, padx=6)
-        ttk.Button(row, text='\u6D4F\u89C8...',
-                   command=self._browse_file).pack(side='left')
-
-        # 输出目录
-        row2 = ttk.Frame(f01)
-        row2.pack(fill='x', pady=(5, 0))
-        ttk.Label(row2, text='\u8F93\u51FA\u76EE\u5F55', width=8,
-                  style='Hint.TLabel').pack(side='left')
-        ttk.Entry(row2, textvariable=self.outdir_var, width=14).pack(
-            side='left', fill='x', expand=True, padx=6)
-        ttk.Button(row2, text='\u9009\u62E9\u76EE\u5F55...',
-                   command=self._browse_dir).pack(side='left')
-        FitLabel(f01, var=self.outdir_hint, style='Hint.TLabel').pack(
-            fill='x', pady=(2, 0))
-
-        # 最终输出到
-        row3 = ttk.Frame(f01)
-        row3.pack(fill='x', pady=(5, 0))
-        ttk.Label(row3, text='\u6700\u7EC8\u8F93\u51FA\u5230', width=8,
-                  style='Hint.TLabel').pack(side='left')
-        fe_out = ttk.Entry(row3, textvariable=self.final_out_var, width=14)
-        fe_out.pack(side='left', fill='x', expand=True, padx=6)
-        fe_out.bind('<FocusOut>', self._on_final_out_change)
-        fe_out.bind('<Return>', self._on_final_out_change)
-        ttk.Button(row3, text='\u6D4F\u89C8...',
-                   command=self._browse_final_out).pack(side='left', padx=2)
-        ttk.Button(row3, text='\u6E05\u7A7A',
-                   command=self._clear_final_out).pack(side='left')
-
-        # 首选引擎
-        self._mk_engine_line(f01)
-
-        ttk.Separator(f01, orient='horizontal').pack(fill='x', pady=6)
-
-        # 两个核心清理复选框
-        ttk.Checkbutton(f01, text='\u53EA\u4FDD\u7559\u6700\u7EC8\u89E3\u538B\u6587\u4EF6\u5939',
-                        variable=self.keep_final_var,
-                        command=self._on_keep_final_change).pack(anchor='w')
-        ttk.Checkbutton(f01, text='\u6574\u7406\u6700\u7EC8\u8F93\u51FA',
-                        variable=self.organize_var,
-                        command=self._on_organize_change).pack(anchor='w', pady=(3, 0))
-
-        # 02 嵌套层数与每层密码矩阵
-        f02 = ttk.LabelFrame(left,
-                             text='02 / \u5D4C\u5957\u5C42\u6570\u4E0E\u6BCF\u5C42\u5BC6\u7801\u77E9\u9635',
-                             padding=8)
-        f02.grid(row=1, column=0, sticky='nsew')
-        f02.columnconfigure(0, weight=1)
-
-        crow = ttk.Frame(f02)
-        crow.pack(fill='x', pady=(0, 6))
-        ttk.Label(crow, text='\u8FDE\u7EED\u89E3\u538B\u6B21\u6570:').pack(side='left')
-        self.cnt_cb = ttk.Combobox(crow, textvariable=self.cnt, state='readonly',
-                                   width=6, values=list(LAYER_CHOICES))
-        self.cnt_cb.pack(side='left', padx=8)
-        self.cnt_cb.bind('<<ComboboxSelected>>', self._on_layers_change)
-        self.cnt_cb.bind('<Return>', self._on_layers_change)
-        ttk.Label(crow, text='\u5C42', style='Hint.TLabel').pack(side='left')
-
-        self._mk_steps_host(f02)
-        self._rebuild_steps()
-
-        # ---------- 右栏 ----------
-        right.rowconfigure(1, weight=1)
-
-        # 03 双轨联动进度监控与任务控制
-        f03 = ttk.LabelFrame(right,
-                             text='03 / \u53CC\u8F68\u8054\u52A8\u8FDB\u5EA6\u76D1\u63A7\u4E0E\u4EFB\u52A1\u63A7\u5236',
-                             padding=8)
-        f03.grid(row=0, column=0, sticky='ew', pady=(0, 6))
-        f03.columnconfigure(0, weight=1)
-
-        self._mk_progress_bars(f03)
-
-        ttk.Separator(f03, orient='horizontal').pack(fill='x', pady=6)
-
-        fa = ttk.Frame(f03)
-        fa.pack(fill='x')
-        fa.columnconfigure(3, weight=1)
-        self._fa = fa
-        self._fa_narrow = None
-        self.go_btn = ttk.Button(fa, text='\u25B6 \u5F00\u59CB\u89E3\u538B(Enter)',
-                                 command=self._start)
-        self.go_btn.grid(row=0, column=0, padx=(0, 4), sticky='w')
-        self.cancel_btn = ttk.Button(fa, text='\u23F9 \u53D6\u6D88(Esc)',
-                                     command=self._cancel, style='Cancel.TButton',
-                                     state='disabled')
-        self.cancel_btn.grid(row=0, column=1, padx=4, sticky='w')
-        self._clear_btn = ttk.Button(fa, text='\U0001F9F9 \u6E05\u7A7A\u65E5\u5FD7',
-                                     command=self._clear_log)
-        self._clear_btn.grid(row=0, column=2, padx=4, sticky='w')
-        self._exit_btn = ttk.Button(fa, text='\u9000\u51FA',
-                                    command=self._on_close)
-        self._exit_btn.grid(row=0, column=3, padx=2, sticky='e')
-        fa.bind('<Configure>', self._fit_action_row, add='+')
-
-        # 04 引擎流式输出（height 只作为自然高度，宽窗时依旧拉伸铺满）
-        flog = self._mk_log_text(right, height=12)
-        flog.grid(row=1, column=0, sticky='nsew')
-
-        # 恢复按钮状态（切模式时如果正在跑，按钮要跟着变）
-        if getattr(self, 'busy', False):
-            try:
-                self.go_btn.configure(state='disabled')
-                self.cancel_btn.configure(state='normal')
-            except Exception:
-                pass
-
-        # ===== 自适应回调 =====
-        try:
-            top.bind('<Configure>', self._fit_header, add='+')
-            body.bind('<Configure>', self._on_wb_body_cfg, add='+')
-            body_scroll.bind_wheel()
-        except Exception:
-            pass
-
-    # ---------------- 自适应布局（v3.5.1） ----------------
-    def _fit_action_row(self, ev=None):
-        """任务按钮行：一行放不下时逐级换行，任何宽度都能点到每个按钮
-
-        0 级  开始 | 取消 | 清空日志 ......... 退出
-        1 级  开始 | 取消 | 清空日志
-               ............................ 退出
-        2 级  开始 | 取消
-               清空日志 ................... 退出
-        """
-        if getattr(self, '_fa', None) is None or getattr(self, '_exit_btn', None) is None:
-            return
-        try:
-            avail = self._fa.winfo_width()
-            w0 = self.go_btn.winfo_reqwidth()
-            w1 = self.cancel_btn.winfo_reqwidth()
-            w2 = self._clear_btn.winfo_reqwidth()
-            w3 = self._exit_btn.winfo_reqwidth()
-        except Exception:
-            return
-        if avail <= 1:
-            return
-        if avail >= w0 + w1 + w2 + w3 + 28:
-            lvl = 0
-        elif avail >= w0 + w1 + w2 + 16:
-            lvl = 1
-        else:
-            lvl = 2
-        if lvl == getattr(self, '_fa_level', None):
-            return
-        self._fa_level = lvl
-        try:
-            if lvl == 0:
-                self._clear_btn.grid_configure(row=0, column=2, columnspan=1,
-                                               sticky='w', pady=0)
-                self._exit_btn.grid_configure(row=0, column=3, columnspan=1,
-                                              sticky='e', pady=0)
-            elif lvl == 1:
-                self._clear_btn.grid_configure(row=0, column=2, columnspan=1,
-                                               sticky='w', pady=0)
-                self._exit_btn.grid_configure(row=1, column=0, columnspan=4,
-                                              sticky='e', pady=(4, 0))
-            else:
-                self._clear_btn.grid_configure(row=1, column=0, columnspan=1,
-                                               sticky='w', pady=(4, 0))
-                self._exit_btn.grid_configure(row=1, column=3, columnspan=1,
-                                              sticky='e', pady=(4, 0))
-        except Exception:
-            pass
-
     def _theme_bg(self):
         """取当前主题的 Frame 背景色，让滚动画布与卡片同色"""
         try:
@@ -4373,126 +4136,7 @@ class MainApp:
         except Exception:
             return None
 
-    def _fit_header(self, _ev=None):
-        """窄窗时把顶部按钮条换到标题下面一行"""
-        t = getattr(self, '_title_lbl', None)
-        b = getattr(self, '_hbtns', None)
-        if t is None or b is None:
-            return
-        try:
-            avail = self.top.winfo_width() - 24
-            need = t.winfo_reqwidth() + b.winfo_reqwidth() + 28
-        except Exception:
-            return
-        if avail <= 1:
-            return
-        narrow = avail < need
-        if narrow == getattr(self, '_header_narrow', None):
-            return
-        self._header_narrow = narrow
-        try:
-            b.pack_forget()
-            if narrow:
-                b.pack(in_=self._h1, side='top', anchor='w', pady=(6, 0))
-            else:
-                b.pack(in_=self._h1, side='right')
-        except Exception:
-            pass
-
-    def _wb_needed_width(self):
-        """双栏并排所需的最小宽度（含左右间距）"""
-        try:
-            return (self._wb_left.winfo_reqwidth()
-                    + self._wb_right.winfo_reqwidth() + 14)
-        except Exception:
-            return 900
-
-    def _on_wb_body_cfg(self, ev):
-        if ev.widget is not getattr(self, '_wb_body', None):
-            return
-        need = self._wb_needed_width() * 0.9
-        # 2% 死区，避免在临界宽度上反复横跳
-        if self._wb_stacked:
-            if ev.width > need * 1.02:
-                self._apply_wb_layout(False)
-        else:
-            if ev.width < need * 0.98:
-                self._apply_wb_layout(True)
-
-    def _apply_wb_layout(self, stacked):
-        """stacked=True 时左右栏改为上下堆叠，全部内容可纵向滚动"""
-        body = getattr(self, '_wb_body', None)
-        left = getattr(self, '_wb_left', None)
-        right = getattr(self, '_wb_right', None)
-        if body is None or left is None or right is None:
-            return
-        if stacked == getattr(self, '_wb_stacked', None):
-            return
-        self._wb_stacked = stacked
-        try:
-            if stacked:
-                # 堆叠时不再要求双栏各自的最小宽度，否则小窗会被顶宽
-                body.columnconfigure(0, minsize=0)
-                body.columnconfigure(1, minsize=0)
-                left.grid_configure(row=0, column=0, columnspan=2,
-                                    sticky='ew', padx=0, pady=(0, 8))
-                right.grid_configure(row=1, column=0, columnspan=2,
-                                     sticky='nsew', padx=0, pady=0)
-                body.rowconfigure(0, weight=0)
-                body.rowconfigure(1, weight=1, minsize=180)
-                left.rowconfigure(1, weight=0)
-            else:
-                body.columnconfigure(0, minsize=260)
-                body.columnconfigure(1, minsize=280)
-                left.grid_configure(row=0, column=0, columnspan=1,
-                                    sticky='nsew', padx=0, pady=0)
-                right.grid_configure(row=0, column=1, columnspan=1,
-                                     sticky='nsew', padx=(12, 0), pady=0)
-                body.rowconfigure(0, weight=1)
-                body.rowconfigure(1, weight=0, minsize=0)
-                left.rowconfigure(1, weight=1)
-        except Exception:
-            pass
-        # 布局尺寸变了，让滚动区重新算一次（布局真正生效要等事件循环）
-        self._wb_refresh_scroll()
-
-    def _wb_refresh_scroll(self):
-        """布局改动后重算滚动区：立刻一次 + 事件循环后一次 + 稍后再兜一次"""
-        sb = getattr(self, '_body_scroll', None)
-        if sb is None:
-            return
-        try:
-            sb.refresh()
-        except Exception:
-            pass
-        try:
-            self.root.after_idle(sb.refresh)
-            self.root.after(60, sb.refresh)
-        except Exception:
-            pass
-
-    def _focus_progress_area(self):
-        """堆叠布局时把视口滚到「进度 / 日志」那一栏"""
-        if not getattr(self, '_wb_stacked', False):
-            return
-        sb = getattr(self, '_body_scroll', None)
-        right = getattr(self, '_wb_right', None)
-        if sb is None or right is None:
-            return
-
-        def _do():
-            try:
-                total = max(1, sb.inner.winfo_height())
-                sb.canvas.yview_moveto(max(0.0, (right.winfo_y() - 8) / float(total)))
-            except Exception:
-                pass
-
-        try:
-            self.root.after_idle(_do)
-        except Exception:
-            pass
-
-        # ---------------- 模式 B：轻量悬浮迷你舱 ----------------
+    # ---------------- 轻量悬浮迷你舱 ----------------
     def _build_compact(self):
         top = ttk.Frame(self.root, padding=8)
         top.pack(fill='both', expand=True, padx=8, pady=8)
@@ -4852,7 +4496,15 @@ class MainApp:
         else:
             self._log('自动检测未找到引擎，请手动选择。')
 
+    def _new_layer_vars(self, index):
+        return {'mode': tk.StringVar(value='auto'),
+                'ext': tk.StringVar(value='zip'),
+                'pw': tk.StringVar(value=self.passwords.default_for(index))}
+
     def _rebuild_steps(self):
+        if self.workspace is not None:
+            self.workspace.build_layers()
+            return
         for w in self.steps_frame.winfo_children():
             w.destroy()
         self.rows = []
@@ -4865,10 +4517,9 @@ class MainApp:
             line1 = ttk.Frame(f)
             line1.pack(fill='x')
             # 复用已有的 Var（同一层号始终是同一个对象）
-            slot = self._row_vars.setdefault(
-                i, {'mode': tk.StringVar(value='auto'),
-                    'ext': tk.StringVar(value='zip'),
-                    'pw': tk.StringVar(value='')})
+            slot = self._row_vars.get(i)
+            if slot is None:
+                slot = self._row_vars[i] = self._new_layer_vars(i)
             mode = slot['mode']
             ext = slot['ext']
             pw = slot['pw']
@@ -4895,9 +4546,6 @@ class MainApp:
                          width=12).pack(side='left', fill='x', expand=True, padx=(0, 2))
             self.rows.append({'mode': mode, 'ext': ext, 'pw': pw, 'idx': i})
         self._bind_steps_wheel()
-        # 层数变了，整页内容高度也变了
-        if getattr(self, 'layout_mode', '') == 'workbench':
-            self._wb_refresh_scroll()
 
     def _setup_dnd(self):
         if self._dnd_tag:
@@ -4923,7 +4571,7 @@ class MainApp:
         return None
 
     def _on_drop(self, ev):
-        fp = self._first((ev.data or '').split())
+        fp = self._first(self.root.tk.splitlist(ev.data or ''))
         if fp:
             self._load_file(fp)
 
@@ -5024,11 +4672,18 @@ class MainApp:
             self.outdir_hint.set(f'当前：{d}')
 
     def _load_file(self, fp):
+        if not fp or self.busy:
+            return
         fp = os.path.abspath(fp)
         if not os.path.isfile(fp):
             messagebox.showwarning('提示', f'文件不存在:\n{fp}')
             return
         self.file_var.set(fp)
+        if not self._workspace_results.get(fp):
+            self.progress_var.set(0)
+            self.file_progress_var.set(0)
+            self.progress_label.set('就绪')
+            self.file_progress_label.set('')
         self._log('')
         self._log(f'文件: {os.path.basename(fp)}')
         self._log(f'大小: {get_file_size_str(os.path.getsize(fp))}')
@@ -5101,8 +4756,8 @@ class MainApp:
         self.busy = True
         self.go_btn.configure(state='disabled')
         self.cancel_btn.configure(state='normal')
-        # 堆叠布局下，滚动到进度区，让用户立刻看到进度与日志
-        self._focus_progress_area()
+        self._active_source = fp
+        self._workspace_results.pop(fp, None)
         self._cur_step = 0
         self._cur_total = n
         self._cur_status = '准备中'
@@ -5294,6 +4949,19 @@ class MainApp:
         return None
 
     def _run_one_step(self, filepath, outdir, mode, force_ext, pw, step_i, current_fmt):
+        forced = force_ext if mode == 'force' else current_fmt
+        if forced and Path(filepath).suffix.lower() == '.' + forced:
+            return self._extract_layer(filepath, outdir, mode, force_ext, pw, step_i, current_fmt)
+        # 伪装文件用独立的文件名交给解压引擎，保留原件供重试或历史任务打开。
+        with tempfile.TemporaryDirectory(prefix='.识别-', dir=outdir) as staging:
+            staged = Path(staging) / Path(filepath).name
+            try:
+                os.link(filepath, staged)
+            except OSError:
+                self._copy_file_cancellable(filepath, staged)
+            return self._extract_layer(str(staged), outdir, mode, force_ext, pw, step_i, current_fmt)
+
+    def _extract_layer(self, filepath, outdir, mode, force_ext, pw, step_i, current_fmt):
         stem = Path(filepath).stem or 'file'
         layer_dir = unique_dirpath(outdir, f"{stem}_解压{step_i}")
         try:
@@ -5448,7 +5116,23 @@ class MainApp:
         self.busy = False
         self.go_btn.configure(state='normal')
         self.cancel_btn.configure(state='disabled')
-        self.progress_var.set(100 if not res.get('cancelled') else self.progress_var.get())
+        if self._active_source:
+            self._workspace_results[self._active_source] = dict(res)
+        if not res.get('cancelled'):
+            self.progress_var.set(res['ok'] / max(1, res['total']) * 100)
+        if self.workspace is not None:
+            if res.get('cancelled'):
+                status = '已取消'
+            elif res.get('error'):
+                status = '解压失败'
+                if not self.workspace.logs.winfo_manager():
+                    self.workspace.toggle_logs()
+            else:
+                status = f"完成 {res['ok']}/{res['total']} 层"
+            self.progress_label.set(status)
+            self.result = None
+            self.done_ev.clear()
+            return
 
         if res.get('cancelled'):
             self.progress_label.set('已取消')
