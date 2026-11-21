@@ -1,0 +1,290 @@
+===============================================================================
+PFTE / Paranoia File & Text Encryption  (project: MIT)
+THIRD-PARTY LICENSE TEXTS (binary-distribution compliance)
+===============================================================================
+
+The BSD licenses require that binary redistributions reproduce the copyright
+notice, the list of conditions, and the disclaimer; Creative Commons Attribution
+requires that the author, the license and any modifications be identified. This
+file collects those notices for every BSD-licensed and CC-licensed third-party
+component bundled in this product. See LICENSE for the full component list and
+the project's own license.
+
+Components covered:
+  1. Zstandard (libzstd)      native, in the pwncenc library      BSD-3-Clause
+  2. Java Image Scaling       com.mortennobel.imagescaling        BSD-3-Clause
+  3. JnaFileChooser           steos.jnafilechooser                BSD-3-Clause
+  4. JPEG Encoder             com.paranoiaworks.steganography.jpeg BSD-2-Clause
+  5. CRYPTOGAMS (in Crypto++) native ARM assembly, in pwncenc      BSD-style
+     Crypto++ (Boost-1.0, individual files public domain) bundles CRYPTOGAMS
+     assembly for 32-bit ARM (aes_armv4.S, sha1_armv4.S, sha256_armv4.S). It is
+     compiled only into 32-bit ARM builds; included here so every distribution
+     can carry it. Reproduced from native/pwncenc/src/License.txt.
+  6. Wirehair                 com.paranoiaworks.sse.recovery.wirehair BSD-3-Clause
+     Pure-Java port of the Wirehair V2 fountain code (error-correction /
+     recovery data). The port reproduces the library's seed, prime-sieve and
+     peel-weight tables verbatim and follows its frozen equation contract;
+     the solver is an independent implementation.
+
+
+-------------------------------------------------------------------------------
+1. Zstandard (libzstd)  —  ZIP method-93 (de)compression, folded into pwncenc
+-------------------------------------------------------------------------------
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+-------------------------------------------------------------------------------
+2. Java Image Scaling  —  com.mortennobel.imagescaling
+-------------------------------------------------------------------------------
+
+Copyright 2013, Morten Nobel-Joergensen
+License: The BSD 3-Clause License  (http://opensource.org/licenses/BSD-3-Clause)
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+-------------------------------------------------------------------------------
+3. JnaFileChooser  —  steos.jnafilechooser
+-------------------------------------------------------------------------------
+
+Copyright (c) 2024, Stefan Oestreicher and contributors. All rights reserved.
+License: The BSD 3-Clause License ("New BSD License")
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+-------------------------------------------------------------------------------
+4. JPEG Encoder  —  com.paranoiaworks.steganography.jpeg.JpegEncoder
+-------------------------------------------------------------------------------
+
+Copyright (c) 1998, James R. Weeks and BioElectroMech.
+License: BSD-2-Clause (per the SPDX-License-Identifier header in JpegEncoder.java)
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+-------------------------------------------------------------------------------
+5. CRYPTOGAMS  —  bundled in Crypto++ (native, in pwncenc; 32-bit ARM only)
+-------------------------------------------------------------------------------
+
+CRYPTOGAMS License
+
+Copyright (c) 2006-2017, CRYPTOGAMS by <appro@openssl.org>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+* Redistributions of source code must retain copyright notices,
+  this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above
+  copyright notice, this list of conditions and the following
+  disclaimer in the documentation and/or other materials
+  provided with the distribution.
+* Neither the name of the CRYPTOGAMS nor the names of its copyright
+  holder and contributors may be used to endorse or promote products
+  derived from this software without specific prior written permission.
+
+
+-------------------------------------------------------------------------------
+6. Wirehair  —  com.paranoiaworks.sse.recovery.wirehair (pure-Java port)
+-------------------------------------------------------------------------------
+
+BSD 3-Clause License
+
+Copyright (c) 2018, Christopher A. Taylor
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Source: https://github.com/catid/wirehair (master, 2026-07-24). The Java port lives in
+RecoveryLibs/src/com/paranoiaworks/sse/recovery/wirehair/; WirehairTables.java carries the
+library's tables verbatim, the remaining classes are a re-implementation of its V2 equation
+contract (V2_WIRE_PROFILE.md) and an independent solver.
+
+
+===============================================================================
+PASSPHRASE WORD LISTS (data files)
+===============================================================================
+
+The password generator's passphrase mode ships several word lists as plain data
+files in SSEBaseEngine/src/rescore/wordlist/. Only the English list carries an
+attribution requirement; it is stated in full below.
+
+
+-------------------------------------------------------------------------------
+EFF Large Wordlist  —  SSEBaseEngine/src/rescore/wordlist/en_words_7776.txt
+-------------------------------------------------------------------------------
+
+Title:    EFF Large Wordlist for Passphrases (eff_large_wordlist.txt)
+Author:   Electronic Frontier Foundation
+Source:   https://www.eff.org/dice
+          https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+License:  Creative Commons Attribution 3.0 Unported (CC BY 3.0)
+          https://creativecommons.org/licenses/by/3.0/
+          Legal code: https://creativecommons.org/licenses/by/3.0/legalcode
+
+CHANGES MADE (stated as required by CC BY 3.0, section 4(b)):
+This is an adaptation. The original file lists each word behind a five-digit
+dice index separated by a tab; in the bundled copy those indices and the tab
+were removed so that the file is one word per line, and a comment header was
+prepended. All 7776 words are otherwise unchanged and remain in the original
+order. Nothing was added, removed or reworded.
+
+The license is referenced by URI rather than reproduced here, which section 4(a)
+of CC BY 3.0 expressly permits. The Electronic Frontier Foundation does not
+endorse this product or its authors.
+
+
+-------------------------------------------------------------------------------
+Public-domain word lists  —  no attribution required, credited voluntarily
+-------------------------------------------------------------------------------
+
+  - de_words_7776.txt   German list from dys2p/wordlists-de (de-7776-v1-diceware),
+                        multi-licensed Unlicense / CC0-1.0 / BSD-3-Clause; used
+                        here under CC0-1.0 (public-domain dedication).
+                        https://github.com/dys2p/wordlists-de
+  - fr_words_7776.txt   French list from ulif/diceware (wordlist_fr.txt),
+                        (c) 2024 Tango <tango.tails@proton.me>, CC0-1.0
+                        (public-domain dedication).
+                        https://github.com/ulif/diceware
+
+Both lists were lightly edited by Paranoia Works (a small number of loaded or
+offensive entries removed and replaced with neutral everyday words, so that each
+list keeps exactly 7776 = 6^5 entries). CC0 imposes no conditions on such use;
+the credit above is given because it is the right thing to do. Each file's own
+header documents the exact edits.
+
+
+-------------------------------------------------------------------------------
+In-house word lists  —  Paranoia Works
+-------------------------------------------------------------------------------
+
+  - ar_words_7776.txt    Arabic word lists, curated in-house by Paranoia Works
+  - ar_words_2701.txt    and covered by this project's own license.
+  - cn_words_7776.txt    Simplified-Chinese list, curated in-house by Paranoia
+                         Works from word frequencies produced with jieba (MIT)
+                         and readings from pypinyin (MIT, Unihan-derived). The
+                         data file is Paranoia Works' own; no code from either
+                         project is bundled.
+  - cn_chengyu_7776.txt  Chinese idioms (chengyu), Paranoia Works, built with the
+                         same MIT-licensed tooling. Not bundled in the Android app.
