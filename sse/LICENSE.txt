@@ -1,0 +1,93 @@
+MIT License
+
+Copyright (c) 2011-2026 Paranoia Works (https://paranoiaworks.com)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+===============================================================================
+THIRD-PARTY COMPONENTS
+===============================================================================
+
+This product bundles third-party components, each distributed under its own
+license. All bundled licenses are permissive and compatible with the MIT
+License above. Copies of the individual license texts are provided alongside
+the corresponding source trees (CompressLibs, CryptoLibs, MiscLibs, native/pwncenc).
+
+  Component                         Package                          License
+  --------------------------------- -------------------------------- -----------------
+  LZMA SDK (7-Zip)                  SevenZip                         Public Domain
+  Kanzi                             io.github.flanglet.kanzi         Apache-2.0
+  Apache Commons Compress           org.apache.commons.compress      Apache-2.0
+  Zstandard (libzstd)               native (in pwncenc)              BSD-3-Clause (dual: GPLv2)
+  aircompressor (zstd decode)       io.airlift.compress.zstd         Apache-2.0
+  Apache Shiro (SoftHashMap)        org.apache.shiro.util            Apache-2.0
+  Argon2 (argon2-jvm pure)          at.gadermaier.argon2             MIT
+  Bouncy Castle                     sse.org.bouncycastle             MIT
+  Crypto++                          native (in pwncenc)              Boost-1.0 (files: Public Domain)
+  jni-Blake3 (NativeBlake3)         io.lktk                          Apache-2.0
+  BLAKE2b (Houshyar)                ove.crypto.digest                CC0-1.0 (Public Domain)
+  JPEG Encoder (steganograms)       com.paranoiaworks.steganography.jpeg  BSD-2-Clause
+  Java Image Scaling                com.mortennobel.imagescaling     BSD-3-Clause
+  Java Native Access (JNA)          com.sun.jna                      Apache-2.0 (dual: LGPL-2.1+)
+  JnaFileChooser                    steos.jnafilechooser             BSD-3-Clause
+  Wirehair (V2 fountain code)       native (in pwncenc)              BSD-3-Clause
+  Wirehair (V2 fountain code)       com.paranoiaworks.sse.recovery.wirehair  BSD-3-Clause (Java port)
+  EFF Large Wordlist (data)         rescore/wordlist/en_words_7776.txt   CC-BY-3.0 (adapted)
+  German wordlist (data)            rescore/wordlist/de_words_7776.txt   CC0-1.0 / Unlicense
+  French wordlist (data)            rescore/wordlist/fr_words_7776.txt   CC0-1.0
+  Arabic wordlists (data)           rescore/wordlist/ar_words_*.txt      Paranoia Works (in-house)
+  Chinese wordlists (data)          rescore/wordlist/cn_*.txt        MIT (derived)
+
+Notes:
+  - JNA is dual-licensed under LGPL 2.1+ OR Apache License 2.0; this project
+    uses it under the Apache License 2.0.
+  - Zstandard (libzstd, native, folded into the pwncenc library) is dual-licensed
+    under BSD-3-Clause OR GPLv2; this project uses it under the BSD-3-Clause
+    license. The pure-Java aircompressor code is a DECODE-ONLY zstd fallback
+    (Apache-2.0). Kanzi is used as a text / steganogram compressor (Apache-2.0).
+  - Crypto++ (native, in the pwncenc library; version 8.9) is licensed as a compilation
+    under the Boost Software License 1.0, with all individual files placed in the public
+    domain; it also bundles CRYPTOGAMS (permissive BSD-style) 32-bit-ARM assembly on that
+    platform. Full text: native/pwncenc/src/License.txt.
+  - The full verbatim BSD license texts for the BSD-licensed components above
+    (Zstandard/libzstd, Java Image Scaling, JnaFileChooser, the JPEG Encoder in
+    com.paranoiaworks.steganography.jpeg, Wirehair, and the CRYPTOGAMS
+    portion of Crypto++) are reproduced in THIRD-PARTY-NOTICES.txt, distributed with this file.
+  - Wirehair (Christopher A. Taylor, BSD-3-Clause) is bundled in two forms. The
+    upstream C++ library (github.com/catid/wirehair, including its GF(256) code) is
+    vendored unmodified in native/pwncenc/src/wirehair/ and compiled into the pwncenc
+    native library - that is the codec the apps use when the native library loads.
+    The pure-Java port (RecoveryLibs) is the fallback and the start-up cross-check:
+    its lookup tables are reproduced verbatim, its V2 equation contract is followed,
+    and the solver is an independent implementation. The upstream license text sits
+    next to the vendored sources (native/pwncenc/src/wirehair/LICENSE).
+  - The passphrase wordlists are data files. en_words_7776.txt is an adaptation of
+    the EFF Large Wordlist ((c) Electronic Frontier Foundation) - the original's dice
+    indices were stripped, the 7776 words are unchanged; the EFF does not endorse this
+    product. de_words_7776.txt and fr_words_7776.txt are public-domain dedications.
+    The full attribution notices, including the licence names, URIs and the statement
+    of changes, are in THIRD-PARTY-NOTICES.txt, distributed with this file;
+  - The JPEG encoder is third-party code under a Paranoia Works package name:
+    JpegEncoder.java is derived from James R. Weeks' / BioElectroMech's 1998 encoder
+    (SPDX header "BSD-2-Clause AND MIT"); the other classes of
+    com.paranoiaworks.steganography.jpeg are original MIT code.
+  - All Paranoia Works original code (com.paranoiaworks.*) is covered by the
+    MIT License above - the one exception under that package name is the
+    JpegEncoder.java derived work noted above.
