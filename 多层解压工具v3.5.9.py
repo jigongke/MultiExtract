@@ -4363,8 +4363,10 @@ class MainApp:
             return True
         if self.passwords.save_layer_profile(count, profile):
             self._saved_layer_profiles[count] = profile
+            if os.name != 'nt' and any(password for password, _, _ in profile):
+                self._log('已保存当前层数的格式设置，密码仅在本次会话中保留。')
             return True
-        self._log('当前层数存档无法加密保存，本次会话内仍可切换使用。')
+        self._log('当前层数存档保存失败，本次会话内仍可切换使用。')
         return False
 
     def _password_choices(self):

@@ -1,4 +1,4 @@
-﻿"""Shared Windows password vault and layer presets that reference its entries."""
+﻿"""Shared password history and layer presets, with DPAPI storage on Windows."""
 
 import base64
 import ctypes
@@ -12,6 +12,8 @@ from uuid import uuid4
 
 if os.name == "nt":
     import msvcrt
+else:
+    import fcntl
 
 
 class DataBlob(ctypes.Structure):
@@ -61,11 +63,17 @@ def _preset(state, layers):
     return [(_entry(state, password), mode, extension) for password, mode, extension in layers]
 
 
+def _preset_formats(presets):
+    return {count: [(mode, extension) for _, mode, extension in profile]
+            for count, profile in presets.items()}
+
+
 class PasswordKeeper:
     def __init__(self, layer_limit):
         self.dir = Path(os.environ.get("APPDATA") or Path.home()) / "MultiExtract"
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.file = self.dir / "password_vault.json"
+        self._persistent_passwords = os.name == "nt"
+        self.file = self.dir / ("password_vault.json" if self._persistent_passwords else "layer_presets.json")
         self._legacy_file = self.dir / "passwords.json"
         self._layer_limit = layer_limit
         self._lock = RLock()
@@ -75,6 +83,8 @@ class PasswordKeeper:
             self._update()
 
     def _read(self):
+        if not self._persistent_passwords:
+            return self._read_portable_presets()
         try:
             document = json.loads(self.file.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -83,6 +93,31 @@ class PasswordKeeper:
         if not isinstance(encrypted, str) or not encrypted.startswith("dpapi:"):
             raise ValueError("Unsupported password vault")
         return self._decode_state(encrypted)
+
+    def _read_portable_presets(self):
+        try:
+            document = json.loads(self.file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            document = {"presets": {}}
+        formats = document.get("presets") if isinstance(document, dict) else None
+        if not isinstance(formats, dict):
+            raise ValueError("Invalid layer presets")
+        session_presets = self._state["presets"]
+        session_formats = _preset_formats(session_presets)
+        presets = {}
+        for count, layers in formats.items():
+            if not isinstance(layers, list) or any(
+                not isinstance(layer, list) or len(layer) != 2
+                or not all(isinstance(value, str) for value in layer) for layer in layers
+            ):
+                raise ValueError("Invalid layer preset")
+            layers = [tuple(layer) for layer in layers]
+            if layers == session_formats.get(count):
+                presets[count] = session_presets[count]
+            else:
+                presets[count] = [(None, mode, extension) for mode, extension in layers]
+        return {"entries": self._state["entries"].copy(), "presets": presets,
+                "legacy_defaults": self._state["legacy_defaults"].copy()}
 
     @staticmethod
     def _decode_state(encrypted):
@@ -111,19 +146,36 @@ class PasswordKeeper:
                 return {self._legacy_file: original}
             if isinstance(buckets, list):
                 buckets = {"1": buckets}
-            if not isinstance(buckets, dict) or any(not isinstance(bucket, list) for bucket in buckets.values()):
+            if not isinstance(buckets, dict):
                 return {}
-            buckets = {layer: [_legacy_password(value) for value in values if isinstance(value, str)]
-                       for layer, values in buckets.items()}
         except (OSError, ValueError):
             return {}
-        ordered = dict.fromkeys(password for values in buckets.values() for password in values if password)
+        complete = True
+        decoded = {}
+        for layer, values in buckets.items():
+            if not isinstance(values, list):
+                complete = False
+                continue
+            passwords = []
+            for value in values:
+                if not isinstance(value, str):
+                    complete = False
+                    continue
+                try:
+                    password = _legacy_password(value)
+                except (OSError, ValueError):
+                    complete = False
+                    continue
+                if password:
+                    passwords.append(password)
+            decoded[layer] = passwords
+        ordered = dict.fromkeys(password for values in decoded.values() for password in values)
         for password in reversed(ordered):
             _entry(state, password)
-        for layer, values in buckets.items():
+        for layer, values in decoded.items():
             if values:
                 state["legacy_defaults"].setdefault(layer, _entry(state, values[0]))
-        return {self._legacy_file: original}
+        return {self._legacy_file: original} if complete else {}
 
     def _migrate_presets(self, state):
         migrated = {}
@@ -146,12 +198,16 @@ class PasswordKeeper:
         return migrated
 
     def _persist(self, state):
-        payload = (json.dumps(state, ensure_ascii=False) + "\0").encode("utf-16-le")
-        encrypted = "dpapi:" + base64.b64encode(_dpapi(payload, protect=True)).decode("ascii")
+        if self._persistent_passwords:
+            payload = (json.dumps(state, ensure_ascii=False) + "\0").encode("utf-16-le")
+            encrypted = "dpapi:" + base64.b64encode(_dpapi(payload, protect=True)).decode("ascii")
+            document = {"vault": encrypted}
+        else:
+            document = {"presets": _preset_formats(state["presets"])}
         with NamedTemporaryFile(dir=self.dir, delete=False, mode="w", encoding="utf-8") as pending:
             temp_path = Path(pending.name)
             try:
-                json.dump({"vault": encrypted}, pending)
+                json.dump(document, pending)
                 pending.flush()
                 os.fsync(pending.fileno())
                 pending.close()
@@ -162,18 +218,32 @@ class PasswordKeeper:
 
     def _update(self, change=None):
         with self._lock:
+            applied = False
             try:
-                # The lock carries no passwords. Reload under the lock to merge
-                # saves from other running instances before replacing the vault.
+                # Reload under the lock to merge saves from other running instances.
                 with (self.dir / "passwords.lock").open("a+b") as lock:
-                    if os.name == "nt":
+                    if self._persistent_passwords:
                         msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                    else:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                     state = self._read()
+                    history_size = (len(state["entries"]), len(state["legacy_defaults"]))
                     migrated = self._migrate_history(state)
-                    migrated.update(self._migrate_presets(state))
+                    if self._persistent_passwords:
+                        migrated.update(self._migrate_presets(state))
+                        history_changed = history_size != (len(state["entries"]), len(state["legacy_defaults"]))
+                    else:
+                        # Legacy credentials remain in their source file on this platform.
+                        migrated.clear()
+                        previous_formats = _preset_formats(state["presets"])
                     changed = change(state) if change else False
+                    applied = True
                     self._state = state
-                    if migrated or changed:
+                    if self._persistent_passwords:
+                        needs_write = migrated or history_changed or changed
+                    else:
+                        needs_write = previous_formats != _preset_formats(state["presets"])
+                    if needs_write:
                         self._persist(state)
                     self._saved_presets = set(state["presets"])
                     for path, original in migrated.items():
@@ -184,7 +254,7 @@ class PasswordKeeper:
                             pass
                 return True
             except (OSError, ValueError):
-                if change:
+                if change and not applied:
                     change(self._state)
                 return False
 
