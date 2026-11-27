@@ -293,11 +293,16 @@ class Workspace:
         commands = ttk.Frame(card, style="WorkspaceRail.TFrame")
         commands.pack(fill="x")
         ttk.Label(commands, text="解压层数", style="WorkspaceCard.TLabel").pack(side="left")
-        app.cnt_cb = ttk.Combobox(commands, textvariable=app.cnt, values=self.layer_choices,
-                                  state="readonly", width=4, style="WorkspaceCard.TCombobox")
-        app.cnt_cb.pack(side="left", padx=(5, 8))
-        app.cnt_cb.bind("<<ComboboxSelected>>", app._on_layers_change)
-        action(commands, "解压选项", self.toggle_options, "WorkspaceCardAction.TButton").pack(side="left")
+        self.layer_buttons = {}
+        for choice in self.layer_choices:
+            count = int(choice)
+            button = action(commands, choice, lambda n=count: self.select_layer_count(n),
+                            "WorkspaceCardAction.TButton")
+            button.configure(width=2)
+            button.pack(side="left", padx=(4, 0))
+            self.layer_buttons[count] = button
+        action(commands, "解压选项", self.toggle_options, "WorkspaceCardAction.TButton").pack(
+            side="left", padx=(8, 0))
         preference = ttk.Combobox(commands, textvariable=app.pref_var, state="readonly",
                                   width=9, style="WorkspaceCard.TCombobox",
                                   values=("自动检测", "WinRAR", "7-Zip", "Bandizip"))
@@ -317,6 +322,12 @@ class Workspace:
                         command=app._on_keep_final_change).pack(anchor="w")
         ttk.Checkbutton(self.options, style="Workspace.TCheckbutton", text="整理最终输出", variable=app.organize_var,
                         command=app._on_organize_change).pack(anchor="w")
+
+    def select_layer_count(self, count):
+        if not self.app.busy:
+            self.app.cnt.set(count)
+            self.app._on_layers_change()
+            self.update_actions()
 
     def path_option(self, caption, variable, browse, change=None, clear=None):
         row = ttk.Frame(self.options, style="WorkspaceRail.TFrame")
@@ -339,10 +350,7 @@ class Workspace:
         self.layer_controls.clear()
         self.open_layers.intersection_update(range(1, app.cnt.get() + 1))
         for index in range(1, app.cnt.get() + 1):
-            slot = app._row_vars.get(index)
-            if slot is None:
-                slot = app._new_layer_vars(index)
-                app._row_vars[index] = slot
+            slot = app._row_vars[index]
             row = ttk.Frame(app.steps_frame)
             row.pack(fill="x", pady=2)
             details = ttk.Frame(row, padding=(10, 4))
@@ -363,7 +371,6 @@ class Workspace:
                 details.pack(fill="x")
             app.rows.append({"idx": index, **slot})
         self.update_layer_states()
-        self.scroll.refresh()
         self.scroll.bind_wheel(app.steps_frame)
 
     def toggle_layer(self, index, details):
@@ -374,7 +381,6 @@ class Workspace:
             self.open_layers.add(index)
             details.pack(fill="x")
         self.layer_label(self.layer_controls[index - 1], index)
-        self.scroll.refresh()
 
     def layer_label(self, header, index):
         app = self.app
@@ -400,14 +406,13 @@ class Workspace:
         if self.logs.winfo_manager():
             self.logs.pack_forget()
             self.log_button.configure(text="运行日志", style="WorkspaceAction.TButton")
-            self.scroll.refresh()
             return
         self.logs.pack(fill="both", expand=True, pady=(10, 0))
         self.log_button.configure(text="收起日志", style="WorkspaceSelected.TButton")
 
         def reveal():
             if self.logs.winfo_manager():
-                self.scroll.refresh()
+                self.logs.update_idletasks()
                 self.scroll.canvas.yview_moveto(1)
 
         self.logs.after_idle(reveal)
@@ -467,7 +472,9 @@ class Workspace:
             app.cancel_btn.pack_forget()
             app.go_btn.pack(side="right")
             app.go_btn.configure(state="normal" if app.file_var.get() else "disabled")
-        app.cnt_cb.configure(state="disabled" if app.busy else "readonly")
+        for count, button in self.layer_buttons.items():
+            style = "WorkspaceSelected.TButton" if count == app.cnt.get() else "WorkspaceCardAction.TButton"
+            button.configure(state="disabled" if app.busy else "normal", style=style)
         for control in (self.choose, self.source_picker, *self.history_controls):
             control.configure(state="disabled" if app.busy else "normal")
 

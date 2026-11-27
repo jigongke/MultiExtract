@@ -1,11 +1,9 @@
 """Adapters for authenticated S.S.E. and PEA file containers."""
 
-import ctypes
 import os
 import shutil
 import subprocess
 import time
-from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -68,35 +66,6 @@ def _pea_executable():
     ])
 
 
-def _pea_dialog_visible(pid):
-    """Some Pea versions display a blocking error dialog even in HIDDEN mode."""
-    if os.name != "nt":
-        return False
-    user32 = ctypes.WinDLL("user32")
-    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    user32.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
-    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
-    user32.IsWindowVisible.argtypes = (wintypes.HWND,)
-    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
-    found = False
-
-    @callback_type
-    def inspect(hwnd, _):
-        nonlocal found
-        owner = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid and user32.IsWindowVisible(hwnd):
-            window_class = ctypes.create_unicode_buffer(32)
-            user32.GetClassNameW(hwnd, window_class, len(window_class))
-            if window_class.value == "#32770":
-                found = True
-                return False
-        return True
-
-    user32.EnumWindows(inspect, 0)
-    return found
-
-
 def _run_decryptor(args, fmt, cwd, env, stop_event, timeout):
     if stop_event.is_set():
         raise DecryptionError("cancelled", "用户取消操作")
@@ -107,7 +76,7 @@ def _run_decryptor(args, fmt, cwd, env, stop_event, timeout):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:
-        # Omit the command line, especially the passphrase required by Pea.
+        # Do not expose child process arguments in user-facing exceptions.
         raise DecryptionError("start", f"无法启动 {DECRYPTION_LABELS[fmt]}（系统错误 {exc.errno}）") from None
     deadline = time.monotonic() + timeout
     try:
@@ -120,8 +89,7 @@ def _run_decryptor(args, fmt, cwd, env, stop_event, timeout):
             try:
                 return proc.wait(timeout=min(0.25, remaining))
             except subprocess.TimeoutExpired:
-                if fmt == "pea" and _pea_dialog_visible(proc.pid):
-                    raise DecryptionError("failed", "PeaZip 报错，请核对密码、分卷是否齐全及文件完整性")
+                continue
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -164,10 +132,12 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
         else:
             # UNPEA creates the named directory itself.
             args = invoke + [str(source), str(output), "RESETDATE", "RESETATTR",
-                             "EXTRACT2DIR", "HIDDEN", password or "", "NOKEYFILE"]
+                             "EXTRACT2DIR", "INTERACTIVE"]
         code = _run_decryptor(args, fmt, staging, env, stop_event, timeout)
         if stop_event.is_set():
             raise DecryptionError("cancelled", "用户取消操作")
+        if fmt == "pea" and code in (-4, 0xFFFFFFFC):
+            raise DecryptionError("cancelled", "用户取消 Pea 解密")
         if fmt == "enc" and code == 3:
             raise DecryptionError("failed", ".enc 密码错误或文件格式无效")
         if fmt == "enc" and code in (6, 7):

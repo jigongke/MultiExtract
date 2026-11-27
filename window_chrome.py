@@ -29,13 +29,12 @@ def install_window_chrome(app, shell, header, title, button):
     win.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_int, ctypes.c_int, wintypes.UINT)
     win.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
-    win.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
-    win.RedrawWindow.argtypes = (wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)
     win.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
     win.MonitorFromWindow.restype = wintypes.HMONITOR
     win.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MonitorInfo))
     hwnd = None
     gesture = None
+    pointer = None
     pending = None
     restore_rect = None
 
@@ -54,9 +53,11 @@ def install_window_chrome(app, shell, header, title, button):
         app.set_window_icon(root)
 
     def move_resize(rect):
-        win.SetWindowPos(hwnd, None, rect.left, rect.top, rect.right - rect.left,
-                         rect.bottom - rect.top, 0x114)
-        win.RedrawWindow(hwnd, None, None, 0x81)
+        width = rect.right - rect.left
+        height = rect.bottom - rect.top
+        # Let Tk lay out its children as it resizes the Windows wrapper.
+        root.geometry(f"{width}x{height}+{rect.left}+{rect.top}")
+        root.update_idletasks()
 
     def maximize(_event=None):
         nonlocal restore_rect
@@ -76,14 +77,14 @@ def install_window_chrome(app, shell, header, title, button):
             maximize_button.configure(text="❐")
         return "break"
 
-    def begin(kind):
-        nonlocal gesture
+    def begin(event, edge=""):
+        nonlocal gesture, pointer
         if not hwnd or restore_rect is not None:
             return "break"
         rect = wintypes.RECT()
-        point = wintypes.POINT()
-        if win.GetWindowRect(hwnd, ctypes.byref(rect)) and win.GetCursorPos(ctypes.byref(point)):
-            gesture = (kind, rect, point, root.minsize())
+        if win.GetWindowRect(hwnd, ctypes.byref(rect)):
+            pointer = (event.x_root, event.y_root)
+            gesture = (edge, rect, pointer, root.minsize())
         return "break"
 
     def update_gesture():
@@ -91,31 +92,37 @@ def install_window_chrome(app, shell, header, title, button):
         pending = None
         if gesture is None:
             return
-        kind, rect, start, (min_width, min_height) = gesture
-        point = wintypes.POINT()
-        if not win.GetCursorPos(ctypes.byref(point)):
-            return
-        dx, dy = point.x - start.x, point.y - start.y
-        if kind == "move":
+        edge, origin, start, (min_width, min_height) = gesture
+        rect = wintypes.RECT(origin.left, origin.top, origin.right, origin.bottom)
+        dx, dy = pointer[0] - start[0], pointer[1] - start[1]
+        if not edge:
             win.SetWindowPos(hwnd, None, rect.left + dx, rect.top + dy, 0, 0, 0x15)
-        else:
-            width = max(min_width, rect.right - rect.left + dx)
-            height = max(min_height, rect.bottom - rect.top + dy)
-            win.SetWindowPos(hwnd, None, 0, 0, width, height, 0x116)
-            win.RedrawWindow(hwnd, None, None, 0x81)
+            return
+        if "w" in edge:
+            rect.left = min(rect.left + dx, rect.right - min_width)
+        elif "e" in edge:
+            rect.right = max(rect.right + dx, rect.left + min_width)
+        if "n" in edge:
+            rect.top = min(rect.top + dy, rect.bottom - min_height)
+        elif "s" in edge:
+            rect.bottom = max(rect.bottom + dy, rect.top + min_height)
+        move_resize(rect)
 
-    def motion(_event):
-        nonlocal pending
-        if gesture is not None and pending is None:
-            pending = shell.after(8, update_gesture)
+    def motion(event):
+        nonlocal pending, pointer
+        if gesture is not None:
+            pointer = (event.x_root, event.y_root)
+            if pending is None:
+                pending = shell.after(8, update_gesture)
         return "break"
 
-    def end(_event):
-        nonlocal gesture, pending
+    def end(event):
+        nonlocal gesture, pending, pointer
         if pending is not None:
             shell.after_cancel(pending)
             pending = None
         if gesture is not None:
+            pointer = (event.x_root, event.y_root)
             update_gesture()
             gesture = None
         return "break"
@@ -128,18 +135,45 @@ def install_window_chrome(app, shell, header, title, button):
     maximize_button = button(header, "□", maximize, "WorkspaceCaption.TButton")
     maximize_button.pack(side="right", padx=(4, 0))
     button(header, "−", minimize, "WorkspaceCaption.TButton").pack(side="right")
-    # A single gesture handler owns the resize. ttk.Sizegrip also installs
-    # drag callbacks at the class level, competing with a custom handler.
-    grip = ttk.Label(shell, text="◢", cursor="size_nw_se", foreground="#8492a7")
-    grip.place(relx=1, rely=1, anchor="se")
-    grip.bind("<ButtonPress-1>", lambda _event: begin("resize"))
-    grip.bind("<B1-Motion>", motion)
-    grip.bind("<ButtonRelease-1>", end)
+    thickness = max(5, round(root.winfo_fpixels("4p")))
+    inset = 2 * thickness
+    placements = {
+        "n": ("sb_v_double_arrow", dict(x=inset, relwidth=1, width=-2 * inset, height=thickness)),
+        "s": ("sb_v_double_arrow", dict(x=inset, rely=1, anchor="sw",
+                                       relwidth=1, width=-2 * inset, height=thickness)),
+        "w": ("sb_h_double_arrow", dict(y=inset, relheight=1, height=-2 * inset, width=thickness)),
+        "e": ("sb_h_double_arrow", dict(y=inset, relx=1, anchor="ne",
+                                       relheight=1, height=-2 * inset, width=thickness)),
+        "nw": ("size_nw_se", dict(width=inset, height=inset)),
+        "ne": ("size_ne_sw", dict(relx=1, anchor="ne", width=inset, height=inset)),
+        "sw": ("size_ne_sw", dict(rely=1, anchor="sw", width=inset, height=inset)),
+        "se": ("size_nw_se", dict(relx=1, rely=1, anchor="se", width=inset, height=inset)),
+    }
+    grips = []
+    for edge, (cursor, placement) in placements.items():
+        grip = ttk.Frame(root, name=f"resize_{edge}", cursor=cursor)
+        grip.place(**placement)
+        grip.bind("<ButtonPress-1>", lambda event, direction=edge: begin(event, direction))
+        grip.bind("<B1-Motion>", motion)
+        grip.bind("<ButtonRelease-1>", end)
+        grips.append(grip)
+
+    def lift_grips():
+        for grip in grips:
+            grip.lift()
+
+    def remove_grips(event):
+        if event.widget is shell:
+            for grip in grips:
+                if grip.winfo_exists():
+                    grip.destroy()
+
+    shell.bind("<Destroy>", remove_grips, add="+")
     for widget in (header, title):
-        widget.bind("<ButtonPress-1>", lambda _event: begin("move"))
+        widget.bind("<ButtonPress-1>", begin)
         widget.bind("<B1-Motion>", motion)
         widget.bind("<ButtonRelease-1>", end)
         widget.bind("<Double-Button-1>", maximize)
     root.overrideredirect(True)
     shell.after_idle(register_taskbar)
-    shell.after_idle(grip.lift)
+    shell.after_idle(lift_grips)

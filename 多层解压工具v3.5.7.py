@@ -59,7 +59,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.6"
+APP_VERSION = "3.5.7"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -1159,7 +1159,7 @@ class EngineManager:
 # ============================================================
 #  五、密码记忆（来自 v2.9，加密存储）
 # ============================================================
-def _dpapi_encrypt(plain: str) -> str:
+def _dpapi_encrypt(plain: str, *, allow_fallback=True) -> str:
     """使用 Windows DPAPI 加密；失败则 base64 混淆"""
     if os.name == 'nt':
         try:
@@ -1178,7 +1178,9 @@ def _dpapi_encrypt(plain: str) -> str:
                 return 'dpapi:' + base64.b64encode(data).decode()
         except Exception:
             pass
-    return 'b64:' + base64.b64encode(plain.encode()).decode()
+    if allow_fallback:
+        return 'b64:' + base64.b64encode(plain.encode()).decode()
+    raise OSError('Windows DPAPI 加密失败')
 
 def _dpapi_decrypt(stored: str) -> str:
     try:
@@ -1262,6 +1264,38 @@ class PasswordKeeper:
     def default_for(self, step):
         b = self.bucket(step)
         return b[0] if b else ''
+
+    def layer_profile(self, count):
+        try:
+            path = self.dir / f'layer_passwords_{count}.dpapi'
+            stored = path.read_text(encoding='utf-8')
+            if not stored.startswith('dpapi:'):
+                return None
+            passwords = json.loads(_dpapi_decrypt(stored))
+            if isinstance(passwords, list) and len(passwords) == count:
+                if all(isinstance(password, str) for password in passwords):
+                    return passwords
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def save_layer_profile(self, count, passwords):
+        try:
+            path = self.dir / f'layer_passwords_{count}.dpapi'
+            protected = _dpapi_encrypt(json.dumps(passwords, ensure_ascii=False), allow_fallback=False)
+            with tempfile.NamedTemporaryFile(dir=self.dir, delete=False, mode='w',
+                                             encoding='utf-8') as pending:
+                temp_path = Path(pending.name)
+                try:
+                    pending.write(protected)
+                    pending.close()
+                    temp_path.replace(path)
+                finally:
+                    pending.close()
+                    temp_path.unlink(missing_ok=True)
+            return True
+        except (OSError, ValueError):
+            return False
 
     def candidates_for(self, step, typed):
         out = []
@@ -2679,149 +2713,52 @@ class FitLabel(ttk.Label):
 
 
 class ScrollBody(ttk.Frame):
-    """整页纵向滚动容器（v3.5.1）
-
-    与 ScrollFrame 的区别：
-      · inner 高度不足一屏时撑满视口，保证内部 weight 行正常拉伸
-      · 内容超出视口时出现纵向滚动条，任何窗口尺寸都能把控件滚到
-      · 滚轮绑定跳过 Text / Canvas / Combobox，避免抢它们的滚动
-    """
+    """A vertically scrollable page whose canvas item keeps its natural height."""
 
     def __init__(self, master, bg=None, **kw):
-        ttk.Frame.__init__(self, master, **kw)
+        super().__init__(master, **kw)
         self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=bg or '#f4f6f9')
         self.vbar = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=self._on_yset)
-        self.canvas.pack(side='left', fill='both', expand=True)
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.canvas.grid(row=0, column=0, sticky='nsew')
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
         self.inner = ttk.Frame(self.canvas)
-        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
-        self._syncing = False
-        self._last = None
-        self._vbar_on = False
-        self._sync_job = None
-        try:
-            self.inner.bind('<Configure>', self._on_canvas, add='+')
-            self.canvas.bind('<Configure>', self._on_canvas, add='+')
-        except Exception:
-            pass
+        self._win = self.canvas.create_window(0, 0, window=self.inner, anchor='nw')
+        self.inner.bind('<Configure>', self._sync)
+        self.canvas.bind('<Configure>', self._sync)
+        self.bind_wheel(self.canvas)
 
     def set_bg(self, color):
         if color:
-            try:
-                self.canvas.configure(bg=color)
-            except Exception:
-                pass
+            self.canvas.configure(bg=color)
 
-    def refresh(self):
-        """布局变化后重算 inner 尺寸与滚动区"""
-        if self._sync_job is not None:
-            self.after_cancel(self._sync_job)
-            self._sync_job = None
-        self._sync()
+    def _sync(self, _event=None):
+        width = self.canvas.winfo_width()
+        height = self.inner.winfo_reqheight()
+        self.canvas.itemconfigure(self._win, width=width)
+        self.canvas.configure(scrollregion=(0, 0, width, height))
+        if height > self.canvas.winfo_height():
+            self.vbar.grid(row=0, column=1, sticky='ns')
+        else:
+            self.vbar.grid_remove()
+            self.canvas.yview_moveto(0)
 
-    def _on_yset(self, first, last):
-        # 滚动条常驻：动态 pack/unpack 会与 Tk 的几何计算打架，
-        # 出现「滚动条停在旧位置」的残影，代价远大于省下的 20px
-        try:
-            self.vbar.set(first, last)
-        except Exception:
-            pass
-
-    def _sync(self, _ev=None):
-        """inner 高度 = max(视口高度, 内容自然高度)
-
-        内容比视口矮时撑满视口（内部 weight 行才能拉伸），
-        比视口高时按内容高度给，滚动条才有东西可滚。
-        滚动条用 place 叠在右边缘：宽度足够就隐藏，避免右侧出现两条
-        并排的滚动条；place 是相对定位，不会像 pack_forget 那样留下残影。
-        """
-        self._sync_job = None
-        if self._syncing:
-            return
-        try:
-            cw = self.canvas.winfo_width()
-            ch = self.canvas.winfo_height()
-        except Exception:
-            return
-        if cw <= 1 or ch <= 1:
-            return
-        try:
-            req = self.inner.winfo_reqheight()
-        except Exception:
-            req = ch
-        # 2px 迟滞，避免在临界高度上反复显隐
-        want = req > ch + 2 if not self._vbar_on else req > ch - 2
-        if want != self._vbar_on:
-            self._vbar_on = want
-            try:
-                if want:
-                    self.vbar.place(relx=1.0, rely=0.0, anchor='ne', relheight=1.0)
-                else:
-                    self.vbar.place_forget()
-            except Exception:
-                pass
-        sbw = 0
-        if self._vbar_on:
-            try:
-                sbw = self.vbar.winfo_reqwidth()
-            except Exception:
-                sbw = 16
-        h = max(ch, req)
-        key = (max(50, cw - sbw), h)
-        if key != self._last:
-            self._syncing = True
-            self._last = key
-            try:
-                self.canvas.itemconfigure(self._win, width=key[0], height=h)
-                self.canvas.configure(scrollregion=(0, 0, key[0], h))
-            except Exception:
-                pass
-            self._syncing = False
-    def _on_canvas(self, ev):
-        if self._sync_job is None:
-            self._sync_job = self.after_idle(self._sync)
-
-    # ---------- 滚轮 ----------
     def bind_wheel(self, target=None):
-        skip = ('Text', 'Canvas', 'Listbox', 'TCombobox', 'Combobox')
+        widget = target if target is not None else self.inner
+        if widget.winfo_class() in ('Text', 'Listbox', 'Scrollbar', 'TScrollbar'):
+            return
+        for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+            widget.bind(sequence, self._wheel)
+        for child in widget.winfo_children():
+            self.bind_wheel(child)
 
-        def _wheel(ev):
-            try:
-                if ev.widget.winfo_class() in skip:
-                    return None
-            except Exception:
-                pass
-            delta = 0
-            num = getattr(ev, 'num', None)
-            if num == 4:
-                delta = -1
-            elif num == 5:
-                delta = 1
-            else:
-                raw = getattr(ev, 'delta', 0) or 0
-                if raw:
-                    delta = -1 if raw > 0 else 1
-            if delta:
-                try:
-                    self.canvas.yview_scroll(delta * 3, 'units')
-                except Exception:
-                    pass
-            return 'break'
-
-        def walk(w):
-            for seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
-                try:
-                    w.bind(seq, _wheel, add='+')
-                except Exception:
-                    pass
-            for child in w.winfo_children():
-                walk(child)
-
-        try:
-            walk(target if target is not None else self.inner)
-        except Exception:
-            pass
-        return True
+    def _wheel(self, event):
+        if event.num == 4 or event.delta > 0:
+            self.canvas.yview_scroll(-3, 'units')
+        elif event.num == 5 or event.delta < 0:
+            self.canvas.yview_scroll(3, 'units')
+        return 'break'
 
 
 class EnginePickerWindow:
@@ -3329,6 +3266,9 @@ class MainApp:
         self.logq = queue.Queue()
         self.done_ev = threading.Event()
         self.result = None
+        self._worker = None
+        self._closing = False
+        self._pump_job = None
 
         try:
             from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -3700,10 +3640,14 @@ class MainApp:
                 self.cnt.set(n)
         except Exception:
             self.cnt.set(n)
+        if n == self._active_layer_count:
+            return
+        self._save_active_layer_profile()
+        self._load_layer_profile(n)
         self.settings.set('layers', n)
         self.settings.save()
         self._rebuild_steps()
-        self._log('解压层数已设为 %d 层（已记住）' % n)
+        self._log(f'已切换到 {n} 层的密码配置。')
 
     # ---------------- 外观：主题 / 字体 / 背景图 ----------------
     def set_window_icon(self, win):
@@ -3833,6 +3777,21 @@ class MainApp:
         self._resize_job = self.root.after(180, lambda: self._relayout_background())
 
     def _on_close(self):
+        if self._worker is not None and self._worker.is_alive():
+            if not self._closing:
+                self._closing = True
+                self._cancel()
+            return
+        self._close_window()
+
+    def _close_window(self):
+        if self._pump_job is not None:
+            self.root.after_cancel(self._pump_job)
+            self._pump_job = None
+        if self._resize_job is not None:
+            self.root.after_cancel(self._resize_job)
+            self._resize_job = None
+        self._save_active_layer_profile()
         try:
             self.settings.set('window_geometry', self.root.geometry())
             self.settings.save()
@@ -3895,9 +3854,9 @@ class MainApp:
         self._drawer_pw_open = False
         self._drawer_log_open = False
 
-        # 每层输入的 Var 池：按层号缓存，切换布局时复用同一对象，
-        # 避免后台线程持有的引用失效。
-        self._row_vars = {}
+        self._layer_vars_by_count = {}
+        self._saved_layer_passwords = {}
+        self._load_layer_profile(self.cnt.get())
 
     def _dpi_factor(self):
         """当前 DPI 相对 100% 的缩放倍数（100%→1.0，125%→1.25 …）
@@ -4532,10 +4491,30 @@ class MainApp:
         else:
             self._log('自动检测未找到引擎，请手动选择。')
 
-    def _new_layer_vars(self, index):
-        return {'mode': tk.StringVar(value='auto'),
-                'ext': tk.StringVar(value='zip'),
-                'pw': tk.StringVar(value=self.passwords.default_for(index))}
+    def _load_layer_profile(self, count):
+        self._active_layer_count = count
+        if count not in self._layer_vars_by_count:
+            passwords = self.passwords.layer_profile(count)
+            if passwords is None:
+                passwords = [self.passwords.default_for(index) for index in range(1, count + 1)]
+            self._saved_layer_passwords[count] = passwords
+            self._layer_vars_by_count[count] = {
+                index: {'mode': tk.StringVar(value='auto'),
+                        'ext': tk.StringVar(value='zip'),
+                        'pw': tk.StringVar(value=password)}
+                for index, password in enumerate(passwords, 1)
+            }
+        self._row_vars = self._layer_vars_by_count[count]
+
+    def _save_active_layer_profile(self):
+        count = self._active_layer_count
+        passwords = [slot['pw'].get() for slot in self._row_vars.values()]
+        if passwords == self._saved_layer_passwords[count]:
+            return
+        if self.passwords.save_layer_profile(count, passwords):
+            self._saved_layer_passwords[count] = passwords
+        else:
+            self._log('当前密码配置无法加密保存，本次会话内仍可切换使用。')
 
     def _rebuild_steps(self):
         if self.workspace is not None:
@@ -4552,16 +4531,10 @@ class MainApp:
             f.pack(fill='x', pady=(2, 0))
             line1 = ttk.Frame(f)
             line1.pack(fill='x')
-            # 复用已有的 Var（同一层号始终是同一个对象）
-            slot = self._row_vars.get(i)
-            if slot is None:
-                slot = self._row_vars[i] = self._new_layer_vars(i)
+            slot = self._row_vars[i]
             mode = slot['mode']
             ext = slot['ext']
             pw = slot['pw']
-            # 密码初始值：仅当它还是空的时候才用默认值填充
-            if not pw.get():
-                pw.set(self.passwords.default_for(i))
             ttk.Label(line1, text=f'\u7B2C{i}\u5C42:', style='Step.TLabel',
                       width=7).pack(side='left')
             ttk.Radiobutton(line1, text='\u81EA\u52A8', value='auto',
@@ -4634,7 +4607,7 @@ class MainApp:
             return
         self._pump_running = True
         try:
-            self.root.after(120, self._pump)
+            self._pump_job = self.root.after(120, self._pump)
         except Exception:
             self._pump_running = False
 
@@ -4664,7 +4637,14 @@ class MainApp:
 
     def _pump(self):
         """日志泵：每 120ms 取一次队列，永不自行终止"""
+        self._pump_job = None
         self._pump_running = True
+        if self._closing:
+            if self._worker.is_alive():
+                self._pump_job = self.root.after(120, self._pump)
+            else:
+                self._close_window()
+            return
         try:
             self._drain_log()
         except Exception:
@@ -4680,7 +4660,7 @@ class MainApp:
         finally:
             # 无论成功、异常还是弹窗，都要继续调度
             try:
-                self.root.after(120, self._pump)
+                self._pump_job = self.root.after(120, self._pump)
             except Exception:
                 self._pump_running = False
 
@@ -4725,7 +4705,9 @@ class MainApp:
         self._log(f'大小: {get_file_size_str(os.path.getsize(fp))}')
         self._log(f'路径: {fp}')
         t = sniff_header(fp)
-        if t in DECRYPTION_LABELS:
+        if t == 'pea':
+            self._log(f'文件头识别: {DECRYPTION_LABELS[t]}，请在 Pea 窗口中输入所需密码。')
+        elif t in DECRYPTION_LABELS:
             self._log(f'文件头识别: {DECRYPTION_LABELS[t]}，请填写本层解密密码。')
         elif Path(fp).suffix.lower().lstrip('.') in DECRYPTION_LABELS and not t:
             self._log('扩展名为加密封装，但未找到支持的文件头。')
@@ -4756,7 +4738,7 @@ class MainApp:
 
     def _start(self):
         self._ensure_pump()      # 万一 after 链意外断掉，这里兜一次
-        if self.busy:
+        if self.busy or self._closing:
             return
         raw = self.file_var.get().strip()
         if not raw:
@@ -4783,11 +4765,12 @@ class MainApp:
         except (ValueError, TypeError):
             messagebox.showerror('错误', '解压层数无效，请选择 1~%d 之间的数字。' % LAYER_MAX)
             return
+        self._save_active_layer_profile()
         self.settings.set('layers', n)
         self.settings.save()
         typed_pws = {}
         for row in self.rows:
-            p = row['pw'].get().strip() or None
+            p = row['pw'].get() or None
             typed_pws[row['idx']] = p
             if p:
                 self.passwords.remember_typed(row['idx'], p)
@@ -4818,11 +4801,8 @@ class MainApp:
         self._log(f'输出根目录: {outdir}')
         self._log('任务已在后台启动，界面可正常操作...')
 
-        worker = threading.Thread(
-            target=self._work,
-            args=(fp, outdir, n, typed_pws, modes),
-            daemon=True)
-        worker.start()
+        self._worker = threading.Thread(target=self._work, args=(fp, outdir, n, typed_pws, modes))
+        self._worker.start()
 
     def _resolve_outdir(self, source_file):
         custom = self.outdir_var.get().strip()
@@ -4942,21 +4922,9 @@ class MainApp:
             log_path = self._save_disk_log()
             if log_path:
                 self._log(f'日志已保存: {log_path}')
-            # v3.2: 重置文件进度条
-            # 改动(FIX-C4)：原实现这两个 root.after 在 done_ev.set() 之前，
-            # 若主窗口正在销毁/关闭，after() 会抛
-            #   RuntimeError: main thread is not in main loop
-            # 一旦抛出，done_ev.set() 永不执行 → _pump 永远等 → 界面卡在
-            # "取消中..."（正是用户遇到的现象）。
-            # 改为：先 set done_ev（保证 UI 一定收到"完成"信号），
-            # 再尽力重置进度条，失败也不影响收尾。
             self.result = res
             self.done_ev.set()
-            try:
-                self.root.after(0, lambda: self.file_progress_var.set(0))
-                self.root.after(0, lambda: self.file_progress_label.set(''))
-            except Exception as _e:
-                logging.debug('重置进度条失败（窗口可能已关闭）: %s', _e)
+
 
     def _learn_ratio(self, archive, out_layer):
         """记录本层实际压缩比，下次据此把 GUI 引擎的进度估算得更准"""
@@ -5033,7 +5001,11 @@ class MainApp:
         dest = unique_dirpath(outdir, f'{stem}_解压{step}')
         label = DECRYPTION_LABELS[fmt]
         self._log(f'  识别到 {label}，正在解密并校验完整性…')
-        self._update_file_progress(0, '', f'{label} 解密中…')
+        status = f'{label} 解密中…'
+        if fmt == 'pea':
+            status = '如弹出 Pea 窗口，请在其中填写密码。'
+            self._log(f'  {status}')
+        self._update_file_progress(0, '', status)
 
         def stage_input(source, staged):
             try:
@@ -5051,7 +5023,7 @@ class MainApp:
                 'start': ErrorCode.PROCESS_START_FAILED,
             }.get(exc.kind, ErrorCode.DECRYPTION_FAILED)
             raise AppError(code, str(exc)) from None
-        if password:
+        if fmt == 'enc' and password:
             self.passwords.record_success(step, password)
         self._update_file_progress(100, '', f'{label} 解密完成')
         return files, dest
@@ -5208,6 +5180,8 @@ class MainApp:
         raise AppError(ErrorCode.PASSWORD_WRONG, f'第{step}层所有密码均不正确')
 
     def _finish(self, res):
+        self.file_progress_var.set(0)
+        self.file_progress_label.set('')
         self.busy = False
         self.go_btn.configure(state='normal')
         self.cancel_btn.configure(state='disabled')
