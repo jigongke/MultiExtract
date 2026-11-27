@@ -7,7 +7,7 @@ v3.4 = v3.3 + 输出整理 + 取消/进度加固 + 网络盘打包
 
 v3.4 新增：
   ✨ 只保留最终解压文件夹：完成后自动删除中间层（_解压1、_解压2 …）
-  ✨ 整理最终输出：把最终目录里的文件夹提到上一层，并删除 jpg 与空目录
+  ✨ 整理最终输出：整理最终目录里的文件夹和顶层 JPG/JPEG 图片
   ✨ 最终输出位置可自选（主窗口「最终输出到」）
   ✨ 全自动记忆：主题 / 字体 / 背景图 / 层数 / 引擎路径 / 清理选项
   🔧 两条进度条全引擎兼容（回车刷新、退格刷新、无换行输出都能解析）
@@ -60,7 +60,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.9"
+APP_VERSION = "3.5.10"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -1188,6 +1188,7 @@ DEFAULT_SETTINGS = {
     'layers': 1,
     'keep_final_only': True,
     'organize_final': True,
+    'delete_final_jpg': False,
     'final_outdir': '',
     'theme': 'light',
     'custom_image': '',
@@ -2894,13 +2895,10 @@ Q10 为什么一直显示"等待解压完成"？
    日志每 30 秒会打印一次等待状态。等不下去就点「取消」。
 
 Q9 「整理最终输出」是做什么的？
-   勾选后（默认开），多层解压全部完成后程序会：
-     · 把最终目录（如 xxx_解压3）里的文件夹全部提到它的上一级目录，
-       也就是把结果从 "输出目录/xxx_解压3/某文件夹" 变成 "输出目录/某文件夹"；
-     · 删除最终目录里的 jpg / jpeg 图片；
-     · 若最终目录已经空了，连它一起删掉（"解压3" 不再存在）。
-   想放到别处，就在主窗口「最终输出到」里选个目录，留空则用当前输出目录。
-   安全规则同 Q8：任务被取消或出错时不动任何文件；重名文件夹会自动加 (1) 后缀。
+   勾选后（默认开启），最终层的文件夹会提到输出目录，也可用「最终输出到」指定位置。
+   顶层 JPG/JPEG 默认保留，与整理后的文件夹并列；只有图片且未指定位置时，留在最终层目录。
+   勾选「整理时删除顶层 JPG/JPEG」才会删除这些图片，子文件夹内的图片不受影响。
+   重名图片和文件夹会自动编号，取消或失败的任务不整理。
 
 Q8 解压完成后中间层文件夹怎么没了？
    主窗口默认勾选「解压完成后只保留最终解压文件夹」：多层解压会依次产生
@@ -3296,107 +3294,87 @@ class MainApp:
         self.final_out_var.set('')
         self._on_final_out_change()
 
-    def _organize_final_output(self, final_dir, outdir, res=None):
-        """整理最终输出
+    def _on_delete_final_jpg_change(self):
+        self.settings.set('delete_final_jpg', bool(self.delete_final_jpg_var.get()))
+        self.settings.save()
 
-        把最终目录（如 xxx_解压3）里的文件夹全部提到它的上一级目录，
-        然后删除该目录里的 jpg/jpeg 图片；若最终目录已空则一并删除。
-        目标位置可用主窗口「最终输出到」指定，留空则用解压目录
-        （即 xxx_解压3 的上级目录）。
-
-        例：  输出根/xxx_解压3/{真正的文件夹, 广告.jpg}
-           →  输出根/真正的文件夹          （jpg 与空的 xxx_解压3 一起删除）
-        """
-        try:
-            if not bool(self.organize_var.get()):
-                return final_dir
-        except Exception:
-            return final_dir
-        if res and (res.get('cancelled') or res.get('error')):
-            return final_dir          # 任务没完整完成，不动任何东西
-        src = os.path.abspath(final_dir)
-        if not final_dir or not os.path.isdir(src):
+    def _organize_final_output(self, final_dir, outdir, res=None, *, delete_jpg=False):
+        """Hoist final folders and optionally move or remove top-level JPG/JPEG files."""
+        if (not final_dir or not self.organize_var.get() or self.cancel_event.is_set()
+                or (res and (res.get('cancelled') or res.get('error')))):
             return final_dir
 
+        src = Path(final_dir).resolve()
+        custom = self.final_out_var.get().strip()
+        target = Path(custom or outdir).resolve()
+        if target != src and target.is_relative_to(src):
+            self._log('  最终输出位置在当前解压文件夹内，已跳过整理。')
+            return final_dir
         try:
-            target_root = self.final_out_var.get().strip()
-        except Exception:
-            target_root = ''
-        target_root = os.path.abspath(target_root) if target_root else os.path.abspath(outdir)
-        if target_root == src:
-            self._log('  最终输出位置与最终目录相同，已改用其上级目录')
-            target_root = os.path.dirname(src)
-        try:
-            os.makedirs(target_root, exist_ok=True)
-        except Exception as e:
-            self._log('  整理最终输出失败（无法创建 %s）: %s' % (target_root, e))
+            entries = sorted(src.iterdir())
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._log(f'  无法整理最终输出：{exc}')
             return final_dir
 
-        # 1) 把最终目录里的文件夹提到上一层
-        moved = []
-        try:
-            names = sorted(os.listdir(src))
-        except Exception:
-            return final_dir
-        for name in names:
-            if self.cancel_event.is_set():
-                self._log('  已取消，停止整理最终输出。')
-                break
-            path = os.path.join(src, name)
-            if not os.path.isdir(path):
-                continue
-            dest = unique_dirpath(target_root, name)
-            try:
-                shutil.move(path, dest)
-                moved.append(dest)
-            except Exception as e:
-                self._log('  移动失败: %s（%s）' % (name, e))
-        if moved:
-            self._log('  已把最终结果提到上一层: %s' % target_root)
-            for dest in moved:
-                self._log('    → ' + os.path.basename(dest))
-
-        # 2) 处理 jpg / jpeg 图片
-        # 改动(FIX-C3)：原实现直接 os.remove 所有 .jpg/.jpeg —— 若压缩包内容
-        # 本身是照片集（解压工具最常见的场景），用户数据会被静默销毁，
-        # 且代码无法区分"广告图"和"用户照片"。
-        # 改为移入 _待确认图片_ 子目录（不删除），由用户自行决定去留。
-        moved_imgs = []
-        img_dir = os.path.join(src, '_待确认图片_')
-        for name in sorted(os.listdir(src)):
-            path = os.path.join(src, name)
-            if os.path.isfile(path) and Path(path).suffix.lower() in ('.jpg', '.jpeg'):
+        moved_folders = []
+        if target != src:
+            for path in entries:
+                if self.cancel_event.is_set():
+                    break
+                if not path.is_dir() or path.is_symlink() or path.is_junction():
+                    continue
                 try:
-                    os.makedirs(img_dir, exist_ok=True)
-                    shutil.move(path, os.path.join(img_dir, name))
-                    moved_imgs.append(name)
-                except Exception as e:
-                    self._log('  移动图片失败: %s（%s）' % (name, e))
-        if moved_imgs:
-            self._log('  图片已移入 %s（未删除，请自行确认）: %s'
-                      % (os.path.basename(img_dir), ', '.join(moved_imgs)))
+                    dest = unique_dirpath(target, path.name)
+                    shutil.move(path, dest)
+                    moved_folders.append(dest)
+                    self._log(f'    → {dest}')
+                except (OSError, RuntimeError) as exc:
+                    self._log(f'  移动失败：{path.name}（{exc}）')
 
-        # 3) 最终目录空了就删掉
-        try:
-            left = os.listdir(src)
-        except Exception:
-            left = None
-        if left == []:
+        moved_images = 0
+        deleted_images = 0
+        move_images = target != src and bool(custom or moved_folders)
+        if delete_jpg or move_images:
+            for path in entries:
+                if self.cancel_event.is_set():
+                    break
+                if path.suffix.lower() not in ('.jpg', '.jpeg') or path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    if delete_jpg:
+                        path.unlink()
+                        deleted_images += 1
+                    else:
+                        dest = unique_filepath(target, path.stem, path.suffix)
+                        shutil.move(path, dest)
+                        moved_images += 1
+                except (OSError, RuntimeError) as exc:
+                    self._log(f'  图片处理失败：{path.name}（{exc}）')
+
+        if moved_images:
+            self._log(f'  已将 {moved_images} 张图片直接输出到：{target}')
+        if deleted_images:
+            self._log(f'  已删除 {deleted_images} 张顶层 JPG/JPEG 图片。')
+        if self.cancel_event.is_set():
+            self._log('  已取消，停止整理最终输出。')
+            return str(src)
+
+        emptied = False
+        if target != src:
             try:
-                os.rmdir(src)
-                self._log('  已删除空目录: ' + os.path.basename(src))
-            except Exception as e:
-                self._log('  删除空目录失败: %s' % e)
-        elif left:
-            self._log('  最终目录仍有内容，保留: ' + os.path.basename(src))
+                emptied = not any(src.iterdir())
+                if emptied:
+                    src.rmdir()
+            except OSError as exc:
+                emptied = False
+                self._log(f'  无法删除空目录：{exc}')
 
-        if len(moved) == 1:
-            return moved[0]
-        if moved:
-            return target_root
-        if left == []:
-            return target_root        # 原目录已删掉，改为指向目标位置
-        return src
+        if moved_images or len(moved_folders) > 1:
+            return str(target)
+        if moved_folders:
+            return moved_folders[0]
+        return str(target if emptied else src)
 
     def _on_keep_final_change(self):
         """是否在完成后清理中间层（记忆到 config.json）"""
@@ -3682,6 +3660,7 @@ class MainApp:
         # 清理策略
         self.keep_final_var = tk.BooleanVar(value=bool(self.settings.get('keep_final_only')))
         self.organize_var = tk.BooleanVar(value=bool(self.settings.get('organize_final')))
+        self.delete_final_jpg_var = tk.BooleanVar(value=bool(self.settings.get('delete_final_jpg')))
 
         # 双轨进度
         self.progress_var = tk.DoubleVar(value=0)
@@ -4060,6 +4039,9 @@ class MainApp:
         ttk.Checkbutton(self._drawer_pw, text='\u6574\u7406\u6700\u7EC8\u8F93\u51FA',
                         variable=self.organize_var,
                         command=self._on_organize_change).pack(anchor='w', pady=(3, 0))
+        ttk.Checkbutton(self._drawer_pw, text='整理时删除顶层 JPG/JPEG',
+                        variable=self.delete_final_jpg_var,
+                        command=self._on_delete_final_jpg_change).pack(anchor='w', pady=(3, 0))
 
         # 最终输出到（迷你舱里也保留，否则 organize 没法指定位置）
         fo = ttk.Frame(self._drawer_pw)
@@ -4657,7 +4639,9 @@ class MainApp:
         self._log(f'输出根目录: {outdir}')
         self._log('任务已在后台启动，界面可正常操作...')
 
-        self._worker = threading.Thread(target=self._work, args=(fp, outdir, n, typed_pws, modes))
+        delete_final_jpg = bool(self.delete_final_jpg_var.get())
+        self._worker = threading.Thread(
+            target=self._work, args=(fp, outdir, n, typed_pws, modes, delete_final_jpg))
         self._worker.start()
 
     def _resolve_outdir(self, source_file):
@@ -4701,7 +4685,7 @@ class MainApp:
             self.root.after(0, lambda: self.progress_label.set(
                 f'第 {step}/{total} 层 — {base} {pct:.0f}%'))
 
-    def _work(self, fp, outdir, n, typed_pws, modes):
+    def _work(self, fp, outdir, n, typed_pws, modes, delete_final_jpg=False):
         res = {'ok': 0, 'total': n, 'open_dir': None, 'error': None, 'cancelled': False}
         try:
             current = fp
@@ -4755,7 +4739,8 @@ class MainApp:
             # 任务跑完（含提前终止）后按设置清理中间层 / 整理最终输出
             self._cleanup_layers(layer_dirs, res, outdir)
             if res.get('open_dir'):
-                organized = self._organize_final_output(res['open_dir'], outdir, res)
+                organized = self._organize_final_output(
+                    res['open_dir'], outdir, res, delete_jpg=delete_final_jpg)
                 if organized:
                     res['open_dir'] = organized
         except AppError as e:

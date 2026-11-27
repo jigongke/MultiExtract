@@ -326,6 +326,9 @@ class Workspace:
                         command=app._on_keep_final_change).pack(anchor="w")
         ttk.Checkbutton(self.options, style="Workspace.TCheckbutton", text="整理最终输出", variable=app.organize_var,
                         command=app._on_organize_change).pack(anchor="w")
+        ttk.Checkbutton(self.options, style="Workspace.TCheckbutton", text="整理时删除顶层 JPG/JPEG",
+                        variable=app.delete_final_jpg_var,
+                        command=app._on_delete_final_jpg_change).pack(anchor="w")
 
     def select_layer_count(self, count):
         if not self.app.busy:
