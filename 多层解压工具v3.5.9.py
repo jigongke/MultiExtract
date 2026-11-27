@@ -60,7 +60,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.8"
+APP_VERSION = "3.5.9"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -4565,7 +4565,7 @@ class MainApp:
         self._log(f'大小: {get_file_size_str(os.path.getsize(fp))}')
         self._log(f'路径: {fp}')
         t = sniff_header(fp)
-        if t == 'pea':
+        if t == 'pea' and os.name != 'nt':
             self._log(f'文件头识别: {DECRYPTION_LABELS[t]}，请在 Pea 窗口中输入所需密码。')
         elif t in DECRYPTION_LABELS:
             self._log(f'文件头识别: {DECRYPTION_LABELS[t]}，请填写本层解密密码。')
@@ -4856,7 +4856,7 @@ class MainApp:
         label = DECRYPTION_LABELS[fmt]
         self._log(f'  识别到 {label}，正在解密并校验完整性…')
         status = f'{label} 解密中…'
-        if fmt == 'pea':
+        if fmt == 'pea' and os.name != 'nt':
             status = '如弹出 Pea 窗口，请在其中填写密码。'
             self._log(f'  {status}')
         self._update_file_progress(0, '', status)

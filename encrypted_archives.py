@@ -133,7 +133,15 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
             # UNPEA creates the named directory itself.
             args = invoke + [str(source), str(output), "RESETDATE", "RESETATTR",
                              "EXTRACT2DIR", "INTERACTIVE"]
-        code = _run_decryptor(args, fmt, staging, env, stop_event, timeout)
+        if fmt == "pea" and os.name == "nt":
+            from pea_desktop import PeaDesktop, PeaInteractionError
+
+            try:
+                code = PeaDesktop().run(args, staging, password, stop_event, timeout)
+            except PeaInteractionError as exc:
+                raise DecryptionError(exc.kind, str(exc)) from None
+        else:
+            code = _run_decryptor(args, fmt, staging, env, stop_event, timeout)
         if stop_event.is_set():
             raise DecryptionError("cancelled", "用户取消操作")
         if fmt == "pea" and code in (-4, 0xFFFFFFFC):
