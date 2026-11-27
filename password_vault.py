@@ -65,44 +65,65 @@ class PasswordKeeper:
     def __init__(self, layer_limit):
         self.dir = Path(os.environ.get("APPDATA") or Path.home()) / "MultiExtract"
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.file = self.dir / "passwords.json"
+        self.file = self.dir / "password_vault.json"
+        self._legacy_file = self.dir / "passwords.json"
         self._layer_limit = layer_limit
         self._lock = RLock()
         self._state = {"entries": {}, "presets": {}, "legacy_defaults": {}}
         self._saved_presets = set()
-        if self.file.exists() or any(self.dir.glob("layer_passwords_*.dpapi")):
+        if self.file.exists() or self._legacy_file.exists() or any(self.dir.glob("layer_passwords_*.dpapi")):
             self._update()
 
     def _read(self):
-        state = {"entries": {}, "presets": {}, "legacy_defaults": {}}
         try:
             document = json.loads(self.file.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return state, False
-        if isinstance(document, dict) and "vault" in document:
-            encrypted = document["vault"]
-            if not isinstance(encrypted, str) or not encrypted.startswith("dpapi:"):
-                raise ValueError("Unsupported password vault")
-            state = json.loads(_unprotect(encrypted))
-            if not isinstance(state, dict) or any(
-                not isinstance(state.get(key), dict) for key in ("entries", "presets", "legacy_defaults")
-            ):
-                raise ValueError("Invalid password vault")
-            return state, False
-        if isinstance(document, list):
-            document = {"1": document}
-        if not isinstance(document, dict) or any(not isinstance(bucket, list) for bucket in document.values()):
-            raise ValueError("Invalid legacy password vault")
-        buckets = {}
-        for count, values in document.items():
-            buckets[count] = [_legacy_password(value) for value in values if isinstance(value, str)]
+            return {"entries": {}, "presets": {}, "legacy_defaults": {}}
+        encrypted = document.get("vault") if isinstance(document, dict) else None
+        if not isinstance(encrypted, str) or not encrypted.startswith("dpapi:"):
+            raise ValueError("Unsupported password vault")
+        return self._decode_state(encrypted)
+
+    @staticmethod
+    def _decode_state(encrypted):
+        state = json.loads(_unprotect(encrypted))
+        if not isinstance(state, dict) or any(
+            not isinstance(state.get(key), dict) for key in ("entries", "presets", "legacy_defaults")
+        ):
+            raise ValueError("Invalid password vault")
+        return state
+
+    def _migrate_history(self, state):
+        try:
+            original = self._legacy_file.read_text(encoding="utf-8")
+            buckets = json.loads(original)
+            if isinstance(buckets, dict) and "vault" in buckets:
+                encrypted = buckets["vault"]
+                if not isinstance(encrypted, str) or not encrypted.startswith("dpapi:"):
+                    return {}
+                old_state = self._decode_state(encrypted)
+                ids = {key: _entry(state, password) for key, password in old_state["entries"].items()}
+                for count, preset in old_state["presets"].items():
+                    state["presets"].setdefault(
+                        count, [(ids.get(key), mode, extension) for key, mode, extension in preset])
+                for layer, key in old_state["legacy_defaults"].items():
+                    state["legacy_defaults"].setdefault(layer, ids.get(key))
+                return {self._legacy_file: original}
+            if isinstance(buckets, list):
+                buckets = {"1": buckets}
+            if not isinstance(buckets, dict) or any(not isinstance(bucket, list) for bucket in buckets.values()):
+                return {}
+            buckets = {layer: [_legacy_password(value) for value in values if isinstance(value, str)]
+                       for layer, values in buckets.items()}
+        except (OSError, ValueError):
+            return {}
         ordered = dict.fromkeys(password for values in buckets.values() for password in values if password)
         for password in reversed(ordered):
             _entry(state, password)
         for layer, values in buckets.items():
             if values:
-                state["legacy_defaults"][layer] = _entry(state, values[0])
-        return state, True
+                state["legacy_defaults"].setdefault(layer, _entry(state, values[0]))
+        return {self._legacy_file: original}
 
     def _migrate_presets(self, state):
         migrated = {}
@@ -131,6 +152,8 @@ class PasswordKeeper:
             temp_path = Path(pending.name)
             try:
                 json.dump({"vault": encrypted}, pending)
+                pending.flush()
+                os.fsync(pending.fileno())
                 pending.close()
                 temp_path.replace(self.file)
             finally:
@@ -145,11 +168,12 @@ class PasswordKeeper:
                 with (self.dir / "passwords.lock").open("a+b") as lock:
                     if os.name == "nt":
                         msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-                    state, legacy = self._read()
-                    migrated = self._migrate_presets(state)
+                    state = self._read()
+                    migrated = self._migrate_history(state)
+                    migrated.update(self._migrate_presets(state))
                     changed = change(state) if change else False
                     self._state = state
-                    if legacy or migrated or changed:
+                    if migrated or changed:
                         self._persist(state)
                     self._saved_presets = set(state["presets"])
                     for path, original in migrated.items():
