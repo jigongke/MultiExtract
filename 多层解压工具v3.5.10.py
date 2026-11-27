@@ -7,7 +7,7 @@ v3.4 = v3.3 + 输出整理 + 取消/进度加固 + 网络盘打包
 
 v3.4 新增：
   ✨ 只保留最终解压文件夹：完成后自动删除中间层（_解压1、_解压2 …）
-  ✨ 整理最终输出：把最终目录里的文件夹提到上一层，并删除 jpg 与空目录
+  ✨ 整理最终输出：整理最终目录里的文件夹和顶层 JPG/JPEG 图片
   ✨ 最终输出位置可自选（主窗口「最终输出到」）
   ✨ 全自动记忆：主题 / 字体 / 背景图 / 层数 / 引擎路径 / 清理选项
   🔧 两条进度条全引擎兼容（回车刷新、退格刷新、无换行输出都能解析）
@@ -45,7 +45,7 @@ if os.name == 'nt':
             pass
 
 import tkinter as tk
-# 内嵌图标（由 tools/make_icon.py 生成）；缺失时程序照常运行
+# 应用图标；缺失时程序照常运行
 try:
     import app_icon as app_icon_mod
 except Exception:
@@ -54,13 +54,14 @@ except Exception:
 from tkinter import ttk, filedialog, messagebox
 
 from modern_ui import Workspace, apply_style
+from password_vault import PasswordKeeper
 from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_container, encrypted_format
 
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.6"
-APP_TITLE = f"多层解压工具 v{APP_VERSION}"
+APP_VERSION = "3.5.10"
+APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
 ARCHIVE_EXTS = ('.zip', '.rar', '.7z')
@@ -1157,125 +1158,6 @@ class EngineManager:
 
 
 # ============================================================
-#  五、密码记忆（来自 v2.9，加密存储）
-# ============================================================
-def _dpapi_encrypt(plain: str) -> str:
-    """使用 Windows DPAPI 加密；失败则 base64 混淆"""
-    if os.name == 'nt':
-        try:
-            import ctypes.wintypes
-            blob_in = ctypes.create_string_buffer(plain.encode('utf-16-le') + b'\x00\x00')
-            class DATA_BLOB(ctypes.Structure):
-                _fields_ = [('cbData', ctypes.wintypes.DWORD),
-                            ('pbData', ctypes.POINTER(ctypes.c_char))]
-            din = DATA_BLOB(len(plain.encode('utf-16-le')) + 2,
-                            ctypes.cast(blob_in, ctypes.POINTER(ctypes.c_char)))
-            dout = DATA_BLOB()
-            if ctypes.windll.crypt32.CryptProtectData(
-                    ctypes.byref(din), None, None, None, None, 0, ctypes.byref(dout)):
-                data = ctypes.string_at(dout.pbData, dout.cbData)
-                ctypes.windll.kernel32.LocalFree(dout.pbData)
-                return 'dpapi:' + base64.b64encode(data).decode()
-        except Exception:
-            pass
-    return 'b64:' + base64.b64encode(plain.encode()).decode()
-
-def _dpapi_decrypt(stored: str) -> str:
-    try:
-        if stored.startswith('dpapi:'):
-            import ctypes.wintypes
-            raw = base64.b64decode(stored[6:])
-            buf = ctypes.create_string_buffer(raw)
-            class DATA_BLOB(ctypes.Structure):
-                _fields_ = [('cbData', ctypes.wintypes.DWORD),
-                            ('pbData', ctypes.POINTER(ctypes.c_char))]
-            din = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-            dout = DATA_BLOB()
-            if ctypes.windll.crypt32.CryptUnprotectData(
-                    ctypes.byref(din), None, None, None, None, 0, ctypes.byref(dout)):
-                out = ctypes.string_at(dout.pbData, dout.cbData)
-                ctypes.windll.kernel32.LocalFree(dout.pbData)
-                return out.decode('utf-16-le')[:-1]
-            return ''
-        if stored.startswith('b64:'):
-            return base64.b64decode(stored[4:]).decode()
-    except Exception:
-        pass
-    return stored  # 旧版明文兼容
-
-
-class PasswordKeeper:
-    def __init__(self):
-        base = os.environ.get('APPDATA') or str(Path.home())
-        self.dir = Path(base) / 'MultiExtract'
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.file = self.dir / 'passwords.json'
-        self.buckets = {}
-        self._load()
-
-    def _load(self):
-        try:
-            if self.file.exists():
-                d = json.loads(self.file.read_text(encoding='utf-8'))
-                if isinstance(d, dict):
-                    self.buckets = {str(k): [_dpapi_decrypt(x) for x in v if isinstance(x, str)]
-                                    for k, v in d.items() if isinstance(v, list)}
-                elif isinstance(d, list):
-                    self.buckets['1'] = [_dpapi_decrypt(x) for x in d if isinstance(x, str)]
-        except Exception:
-            pass
-
-    def _persist(self):
-        try:
-            enc = {k: [_dpapi_encrypt(x) for x in v]
-                   for k, v in self.buckets.items()}
-            self.file.write_text(json.dumps(enc, ensure_ascii=False), encoding='utf-8')
-        except Exception:
-            pass
-
-    def remember_typed(self, step, pw):
-        if not pw:
-            return
-        key = str(step)
-        if key not in self.buckets:
-            self.buckets[key] = []
-        if pw not in self.buckets[key]:
-            self.buckets[key].append(pw)
-            self.buckets[key] = self.buckets[key][:50]
-            self._persist()
-
-    def record_success(self, step, pw):
-        if not pw:
-            return
-        key = str(step)
-        if key not in self.buckets:
-            self.buckets[key] = []
-        if pw in self.buckets[key]:
-            self.buckets[key].remove(pw)
-        self.buckets[key].insert(0, pw)
-        self.buckets[key] = self.buckets[key][:50]
-        self._persist()
-
-    def bucket(self, step):
-        return self.buckets.get(str(step), []).copy()
-
-    def default_for(self, step):
-        b = self.bucket(step)
-        return b[0] if b else ''
-
-    def candidates_for(self, step, typed):
-        out = []
-        if typed:
-            out.append(typed)
-        for p in self.bucket(step):
-            if p not in out:
-                out.append(p)
-        if not out:
-            out = [None]
-        return out
-
-
-# ============================================================
 #  六、外观设置：主题 / 字体 / 自定义背景图（v3.3 新增）
 # ============================================================
 def app_data_dir():
@@ -1306,6 +1188,7 @@ DEFAULT_SETTINGS = {
     'layers': 1,
     'keep_final_only': True,
     'organize_final': True,
+    'delete_final_jpg': False,
     'final_outdir': '',
     'theme': 'light',
     'custom_image': '',
@@ -2230,7 +2113,7 @@ class SettingsWindow:
 
         pv = ttk.LabelFrame(f, text='预览', padding=8)
         pv.grid(row=5, column=0, columnspan=3, sticky='ew', pady=(6, 0))
-        self.font_preview = tk.Label(pv, text='多层解压工具 v3.4  ·  MultiExtract 0123456789',
+        self.font_preview = tk.Label(pv, text=f'{APP_TITLE}  ·  MultiExtract 0123456789',
                                      anchor='w', justify='left', padx=6, pady=10)
         self.font_preview.pack(fill='x')
         self.font_preview_log = tk.Label(pv, text='[日志] 第 1/3 层  已解压 128.4 MB | 12.6 MB/s | 剩余 8秒',
@@ -2679,149 +2562,52 @@ class FitLabel(ttk.Label):
 
 
 class ScrollBody(ttk.Frame):
-    """整页纵向滚动容器（v3.5.1）
-
-    与 ScrollFrame 的区别：
-      · inner 高度不足一屏时撑满视口，保证内部 weight 行正常拉伸
-      · 内容超出视口时出现纵向滚动条，任何窗口尺寸都能把控件滚到
-      · 滚轮绑定跳过 Text / Canvas / Combobox，避免抢它们的滚动
-    """
+    """A vertically scrollable page whose canvas item keeps its natural height."""
 
     def __init__(self, master, bg=None, **kw):
-        ttk.Frame.__init__(self, master, **kw)
+        super().__init__(master, **kw)
         self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=bg or '#f4f6f9')
         self.vbar = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=self._on_yset)
-        self.canvas.pack(side='left', fill='both', expand=True)
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.canvas.grid(row=0, column=0, sticky='nsew')
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
         self.inner = ttk.Frame(self.canvas)
-        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
-        self._syncing = False
-        self._last = None
-        self._vbar_on = False
-        self._sync_job = None
-        try:
-            self.inner.bind('<Configure>', self._on_canvas, add='+')
-            self.canvas.bind('<Configure>', self._on_canvas, add='+')
-        except Exception:
-            pass
+        self._win = self.canvas.create_window(0, 0, window=self.inner, anchor='nw')
+        self.inner.bind('<Configure>', self._sync)
+        self.canvas.bind('<Configure>', self._sync)
+        self.bind_wheel(self.canvas)
 
     def set_bg(self, color):
         if color:
-            try:
-                self.canvas.configure(bg=color)
-            except Exception:
-                pass
+            self.canvas.configure(bg=color)
 
-    def refresh(self):
-        """布局变化后重算 inner 尺寸与滚动区"""
-        if self._sync_job is not None:
-            self.after_cancel(self._sync_job)
-            self._sync_job = None
-        self._sync()
+    def _sync(self, _event=None):
+        width = self.canvas.winfo_width()
+        height = self.inner.winfo_reqheight()
+        self.canvas.itemconfigure(self._win, width=width)
+        self.canvas.configure(scrollregion=(0, 0, width, height))
+        if height > self.canvas.winfo_height():
+            self.vbar.grid(row=0, column=1, sticky='ns')
+        else:
+            self.vbar.grid_remove()
+            self.canvas.yview_moveto(0)
 
-    def _on_yset(self, first, last):
-        # 滚动条常驻：动态 pack/unpack 会与 Tk 的几何计算打架，
-        # 出现「滚动条停在旧位置」的残影，代价远大于省下的 20px
-        try:
-            self.vbar.set(first, last)
-        except Exception:
-            pass
-
-    def _sync(self, _ev=None):
-        """inner 高度 = max(视口高度, 内容自然高度)
-
-        内容比视口矮时撑满视口（内部 weight 行才能拉伸），
-        比视口高时按内容高度给，滚动条才有东西可滚。
-        滚动条用 place 叠在右边缘：宽度足够就隐藏，避免右侧出现两条
-        并排的滚动条；place 是相对定位，不会像 pack_forget 那样留下残影。
-        """
-        self._sync_job = None
-        if self._syncing:
-            return
-        try:
-            cw = self.canvas.winfo_width()
-            ch = self.canvas.winfo_height()
-        except Exception:
-            return
-        if cw <= 1 or ch <= 1:
-            return
-        try:
-            req = self.inner.winfo_reqheight()
-        except Exception:
-            req = ch
-        # 2px 迟滞，避免在临界高度上反复显隐
-        want = req > ch + 2 if not self._vbar_on else req > ch - 2
-        if want != self._vbar_on:
-            self._vbar_on = want
-            try:
-                if want:
-                    self.vbar.place(relx=1.0, rely=0.0, anchor='ne', relheight=1.0)
-                else:
-                    self.vbar.place_forget()
-            except Exception:
-                pass
-        sbw = 0
-        if self._vbar_on:
-            try:
-                sbw = self.vbar.winfo_reqwidth()
-            except Exception:
-                sbw = 16
-        h = max(ch, req)
-        key = (max(50, cw - sbw), h)
-        if key != self._last:
-            self._syncing = True
-            self._last = key
-            try:
-                self.canvas.itemconfigure(self._win, width=key[0], height=h)
-                self.canvas.configure(scrollregion=(0, 0, key[0], h))
-            except Exception:
-                pass
-            self._syncing = False
-    def _on_canvas(self, ev):
-        if self._sync_job is None:
-            self._sync_job = self.after_idle(self._sync)
-
-    # ---------- 滚轮 ----------
     def bind_wheel(self, target=None):
-        skip = ('Text', 'Canvas', 'Listbox', 'TCombobox', 'Combobox')
+        widget = target if target is not None else self.inner
+        if widget.winfo_class() in ('Text', 'Listbox', 'Scrollbar', 'TScrollbar'):
+            return
+        for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+            widget.bind(sequence, self._wheel)
+        for child in widget.winfo_children():
+            self.bind_wheel(child)
 
-        def _wheel(ev):
-            try:
-                if ev.widget.winfo_class() in skip:
-                    return None
-            except Exception:
-                pass
-            delta = 0
-            num = getattr(ev, 'num', None)
-            if num == 4:
-                delta = -1
-            elif num == 5:
-                delta = 1
-            else:
-                raw = getattr(ev, 'delta', 0) or 0
-                if raw:
-                    delta = -1 if raw > 0 else 1
-            if delta:
-                try:
-                    self.canvas.yview_scroll(delta * 3, 'units')
-                except Exception:
-                    pass
-            return 'break'
-
-        def walk(w):
-            for seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
-                try:
-                    w.bind(seq, _wheel, add='+')
-                except Exception:
-                    pass
-            for child in w.winfo_children():
-                walk(child)
-
-        try:
-            walk(target if target is not None else self.inner)
-        except Exception:
-            pass
-        return True
+    def _wheel(self, event):
+        if event.num == 4 or event.delta > 0:
+            self.canvas.yview_scroll(-3, 'units')
+        elif event.num == 5 or event.delta < 0:
+            self.canvas.yview_scroll(3, 'units')
+        return 'break'
 
 
 class EnginePickerWindow:
@@ -3109,13 +2895,10 @@ Q10 为什么一直显示"等待解压完成"？
    日志每 30 秒会打印一次等待状态。等不下去就点「取消」。
 
 Q9 「整理最终输出」是做什么的？
-   勾选后（默认开），多层解压全部完成后程序会：
-     · 把最终目录（如 xxx_解压3）里的文件夹全部提到它的上一级目录，
-       也就是把结果从 "输出目录/xxx_解压3/某文件夹" 变成 "输出目录/某文件夹"；
-     · 删除最终目录里的 jpg / jpeg 图片；
-     · 若最终目录已经空了，连它一起删掉（"解压3" 不再存在）。
-   想放到别处，就在主窗口「最终输出到」里选个目录，留空则用当前输出目录。
-   安全规则同 Q8：任务被取消或出错时不动任何文件；重名文件夹会自动加 (1) 后缀。
+   勾选后（默认开启），最终层的文件夹会提到输出目录，也可用「最终输出到」指定位置。
+   顶层 JPG/JPEG 默认保留，与整理后的文件夹并列；只有图片且未指定位置时，留在最终层目录。
+   勾选「整理时删除顶层 JPG/JPEG」才会删除这些图片，子文件夹内的图片不受影响。
+   重名图片和文件夹会自动编号，取消或失败的任务不整理。
 
 Q8 解压完成后中间层文件夹怎么没了？
    主窗口默认勾选「解压完成后只保留最终解压文件夹」：多层解压会依次产生
@@ -3311,7 +3094,7 @@ class MainApp:
                 pass
         self.settings = Settings()
         self.settings.update({'theme': 'light', 'image_blend': 0, 'font_ui': 'Microsoft YaHei UI', 'font_ui_size': 10, 'font_ui_bold': False})
-        self.passwords = PasswordKeeper()
+        self.passwords = PasswordKeeper(LAYER_MAX)
         self.engine = EngineManager(pref=self.settings.get('engine_pref', 'auto'),
                                     manual_path=str(self.settings.get('engine') or ''))
         self.busy = False
@@ -3329,6 +3112,9 @@ class MainApp:
         self.logq = queue.Queue()
         self.done_ev = threading.Event()
         self.result = None
+        self._worker = None
+        self._closing = False
+        self._pump_job = None
 
         try:
             from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -3508,107 +3294,87 @@ class MainApp:
         self.final_out_var.set('')
         self._on_final_out_change()
 
-    def _organize_final_output(self, final_dir, outdir, res=None):
-        """整理最终输出
+    def _on_delete_final_jpg_change(self):
+        self.settings.set('delete_final_jpg', bool(self.delete_final_jpg_var.get()))
+        self.settings.save()
 
-        把最终目录（如 xxx_解压3）里的文件夹全部提到它的上一级目录，
-        然后删除该目录里的 jpg/jpeg 图片；若最终目录已空则一并删除。
-        目标位置可用主窗口「最终输出到」指定，留空则用解压目录
-        （即 xxx_解压3 的上级目录）。
-
-        例：  输出根/xxx_解压3/{真正的文件夹, 广告.jpg}
-           →  输出根/真正的文件夹          （jpg 与空的 xxx_解压3 一起删除）
-        """
-        try:
-            if not bool(self.organize_var.get()):
-                return final_dir
-        except Exception:
-            return final_dir
-        if res and (res.get('cancelled') or res.get('error')):
-            return final_dir          # 任务没完整完成，不动任何东西
-        src = os.path.abspath(final_dir)
-        if not final_dir or not os.path.isdir(src):
+    def _organize_final_output(self, final_dir, outdir, res=None, *, delete_jpg=False):
+        """Hoist final folders and optionally move or remove top-level JPG/JPEG files."""
+        if (not final_dir or not self.organize_var.get() or self.cancel_event.is_set()
+                or (res and (res.get('cancelled') or res.get('error')))):
             return final_dir
 
+        src = Path(final_dir).resolve()
+        custom = self.final_out_var.get().strip()
+        target = Path(custom or outdir).resolve()
+        if target != src and target.is_relative_to(src):
+            self._log('  最终输出位置在当前解压文件夹内，已跳过整理。')
+            return final_dir
         try:
-            target_root = self.final_out_var.get().strip()
-        except Exception:
-            target_root = ''
-        target_root = os.path.abspath(target_root) if target_root else os.path.abspath(outdir)
-        if target_root == src:
-            self._log('  最终输出位置与最终目录相同，已改用其上级目录')
-            target_root = os.path.dirname(src)
-        try:
-            os.makedirs(target_root, exist_ok=True)
-        except Exception as e:
-            self._log('  整理最终输出失败（无法创建 %s）: %s' % (target_root, e))
+            entries = sorted(src.iterdir())
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._log(f'  无法整理最终输出：{exc}')
             return final_dir
 
-        # 1) 把最终目录里的文件夹提到上一层
-        moved = []
-        try:
-            names = sorted(os.listdir(src))
-        except Exception:
-            return final_dir
-        for name in names:
-            if self.cancel_event.is_set():
-                self._log('  已取消，停止整理最终输出。')
-                break
-            path = os.path.join(src, name)
-            if not os.path.isdir(path):
-                continue
-            dest = unique_dirpath(target_root, name)
-            try:
-                shutil.move(path, dest)
-                moved.append(dest)
-            except Exception as e:
-                self._log('  移动失败: %s（%s）' % (name, e))
-        if moved:
-            self._log('  已把最终结果提到上一层: %s' % target_root)
-            for dest in moved:
-                self._log('    → ' + os.path.basename(dest))
-
-        # 2) 处理 jpg / jpeg 图片
-        # 改动(FIX-C3)：原实现直接 os.remove 所有 .jpg/.jpeg —— 若压缩包内容
-        # 本身是照片集（解压工具最常见的场景），用户数据会被静默销毁，
-        # 且代码无法区分"广告图"和"用户照片"。
-        # 改为移入 _待确认图片_ 子目录（不删除），由用户自行决定去留。
-        moved_imgs = []
-        img_dir = os.path.join(src, '_待确认图片_')
-        for name in sorted(os.listdir(src)):
-            path = os.path.join(src, name)
-            if os.path.isfile(path) and Path(path).suffix.lower() in ('.jpg', '.jpeg'):
+        moved_folders = []
+        if target != src:
+            for path in entries:
+                if self.cancel_event.is_set():
+                    break
+                if not path.is_dir() or path.is_symlink() or path.is_junction():
+                    continue
                 try:
-                    os.makedirs(img_dir, exist_ok=True)
-                    shutil.move(path, os.path.join(img_dir, name))
-                    moved_imgs.append(name)
-                except Exception as e:
-                    self._log('  移动图片失败: %s（%s）' % (name, e))
-        if moved_imgs:
-            self._log('  图片已移入 %s（未删除，请自行确认）: %s'
-                      % (os.path.basename(img_dir), ', '.join(moved_imgs)))
+                    dest = unique_dirpath(target, path.name)
+                    shutil.move(path, dest)
+                    moved_folders.append(dest)
+                    self._log(f'    → {dest}')
+                except (OSError, RuntimeError) as exc:
+                    self._log(f'  移动失败：{path.name}（{exc}）')
 
-        # 3) 最终目录空了就删掉
-        try:
-            left = os.listdir(src)
-        except Exception:
-            left = None
-        if left == []:
+        moved_images = 0
+        deleted_images = 0
+        move_images = target != src and bool(custom or moved_folders)
+        if delete_jpg or move_images:
+            for path in entries:
+                if self.cancel_event.is_set():
+                    break
+                if path.suffix.lower() not in ('.jpg', '.jpeg') or path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    if delete_jpg:
+                        path.unlink()
+                        deleted_images += 1
+                    else:
+                        dest = unique_filepath(target, path.stem, path.suffix)
+                        shutil.move(path, dest)
+                        moved_images += 1
+                except (OSError, RuntimeError) as exc:
+                    self._log(f'  图片处理失败：{path.name}（{exc}）')
+
+        if moved_images:
+            self._log(f'  已将 {moved_images} 张图片直接输出到：{target}')
+        if deleted_images:
+            self._log(f'  已删除 {deleted_images} 张顶层 JPG/JPEG 图片。')
+        if self.cancel_event.is_set():
+            self._log('  已取消，停止整理最终输出。')
+            return str(src)
+
+        emptied = False
+        if target != src:
             try:
-                os.rmdir(src)
-                self._log('  已删除空目录: ' + os.path.basename(src))
-            except Exception as e:
-                self._log('  删除空目录失败: %s' % e)
-        elif left:
-            self._log('  最终目录仍有内容，保留: ' + os.path.basename(src))
+                emptied = not any(src.iterdir())
+                if emptied:
+                    src.rmdir()
+            except OSError as exc:
+                emptied = False
+                self._log(f'  无法删除空目录：{exc}')
 
-        if len(moved) == 1:
-            return moved[0]
-        if moved:
-            return target_root
-        if left == []:
-            return target_root        # 原目录已删掉，改为指向目标位置
-        return src
+        if moved_images or len(moved_folders) > 1:
+            return str(target)
+        if moved_folders:
+            return moved_folders[0]
+        return str(target if emptied else src)
 
     def _on_keep_final_change(self):
         """是否在完成后清理中间层（记忆到 config.json）"""
@@ -3700,10 +3466,14 @@ class MainApp:
                 self.cnt.set(n)
         except Exception:
             self.cnt.set(n)
+        if n == self._active_layer_count:
+            return
+        self._save_active_layer_profile()
+        self._load_layer_profile(n)
         self.settings.set('layers', n)
         self.settings.save()
         self._rebuild_steps()
-        self._log('解压层数已设为 %d 层（已记住）' % n)
+        self._log(f'已切换到 {n} 层的密码配置。')
 
     # ---------------- 外观：主题 / 字体 / 背景图 ----------------
     def set_window_icon(self, win):
@@ -3833,6 +3603,21 @@ class MainApp:
         self._resize_job = self.root.after(180, lambda: self._relayout_background())
 
     def _on_close(self):
+        if self._worker is not None and self._worker.is_alive():
+            if not self._closing:
+                self._closing = True
+                self._cancel()
+            return
+        self._close_window()
+
+    def _close_window(self):
+        if self._pump_job is not None:
+            self.root.after_cancel(self._pump_job)
+            self._pump_job = None
+        if self._resize_job is not None:
+            self.root.after_cancel(self._resize_job)
+            self._resize_job = None
+        self._save_active_layer_profile()
         try:
             self.settings.set('window_geometry', self.root.geometry())
             self.settings.save()
@@ -3875,6 +3660,7 @@ class MainApp:
         # 清理策略
         self.keep_final_var = tk.BooleanVar(value=bool(self.settings.get('keep_final_only')))
         self.organize_var = tk.BooleanVar(value=bool(self.settings.get('organize_final')))
+        self.delete_final_jpg_var = tk.BooleanVar(value=bool(self.settings.get('delete_final_jpg')))
 
         # 双轨进度
         self.progress_var = tk.DoubleVar(value=0)
@@ -3895,9 +3681,9 @@ class MainApp:
         self._drawer_pw_open = False
         self._drawer_log_open = False
 
-        # 每层输入的 Var 池：按层号缓存，切换布局时复用同一对象，
-        # 避免后台线程持有的引用失效。
-        self._row_vars = {}
+        self._layer_vars_by_count = {}
+        self._saved_layer_profiles = {}
+        self._load_layer_profile(self.cnt.get())
 
     def _dpi_factor(self):
         """当前 DPI 相对 100% 的缩放倍数（100%→1.0，125%→1.25 …）
@@ -4253,6 +4039,9 @@ class MainApp:
         ttk.Checkbutton(self._drawer_pw, text='\u6574\u7406\u6700\u7EC8\u8F93\u51FA',
                         variable=self.organize_var,
                         command=self._on_organize_change).pack(anchor='w', pady=(3, 0))
+        ttk.Checkbutton(self._drawer_pw, text='整理时删除顶层 JPG/JPEG',
+                        variable=self.delete_final_jpg_var,
+                        command=self._on_delete_final_jpg_change).pack(anchor='w', pady=(3, 0))
 
         # 最终输出到（迷你舱里也保留，否则 organize 没法指定位置）
         fo = ttk.Frame(self._drawer_pw)
@@ -4532,10 +4321,45 @@ class MainApp:
         else:
             self._log('自动检测未找到引擎，请手动选择。')
 
-    def _new_layer_vars(self, index):
-        return {'mode': tk.StringVar(value='auto'),
-                'ext': tk.StringVar(value='zip'),
-                'pw': tk.StringVar(value=self.passwords.default_for(index))}
+    def _load_layer_profile(self, count):
+        self._active_layer_count = count
+        if count not in self._layer_vars_by_count:
+            profile = self.passwords.layer_profile(count)
+            if profile is None:
+                profile = [(self.passwords.default_for(index), 'auto', 'zip')
+                           for index in range(1, count + 1)]
+            self._saved_layer_profiles[count] = profile
+            self._layer_vars_by_count[count] = {
+                index: {'mode': tk.StringVar(value=mode),
+                        'ext': tk.StringVar(value=extension),
+                        'pw': tk.StringVar(value=password)}
+                for index, (password, mode, extension) in enumerate(profile, 1)
+            }
+        self._row_vars = self._layer_vars_by_count[count]
+
+    def _save_active_layer_profile(self, *, force=False):
+        count = self._active_layer_count
+        profile = [(slot['pw'].get(), slot['mode'].get(), slot['ext'].get())
+                   for slot in self._row_vars.values()]
+        if not force and profile == self._saved_layer_profiles[count]:
+            return True
+        if self.passwords.save_layer_profile(count, profile):
+            self._saved_layer_profiles[count] = profile
+            if os.name != 'nt' and any(password for password, _, _ in profile):
+                self._log('已保存当前层数的格式设置，密码仅在本次会话中保留。')
+            return True
+        self._log('当前层数存档保存失败，本次会话内仍可切换使用。')
+        return False
+
+    def _password_choices(self):
+        values = self.passwords.choices()
+        drafts = (slot['pw'].get() for slot in self._row_vars.values())
+        return list(dict.fromkeys([*values, *(password for password in drafts if password)]))
+
+    def _password_combobox(self, parent, variable, **options):
+        field = ttk.Combobox(parent, textvariable=variable, values=self._password_choices(), **options)
+        field.configure(postcommand=lambda: field.configure(values=self._password_choices()))
+        return field
 
     def _rebuild_steps(self):
         if self.workspace is not None:
@@ -4552,16 +4376,10 @@ class MainApp:
             f.pack(fill='x', pady=(2, 0))
             line1 = ttk.Frame(f)
             line1.pack(fill='x')
-            # 复用已有的 Var（同一层号始终是同一个对象）
-            slot = self._row_vars.get(i)
-            if slot is None:
-                slot = self._row_vars[i] = self._new_layer_vars(i)
+            slot = self._row_vars[i]
             mode = slot['mode']
             ext = slot['ext']
             pw = slot['pw']
-            # 密码初始值：仅当它还是空的时候才用默认值填充
-            if not pw.get():
-                pw.set(self.passwords.default_for(i))
             ttk.Label(line1, text=f'\u7B2C{i}\u5C42:', style='Step.TLabel',
                       width=7).pack(side='left')
             ttk.Radiobutton(line1, text='\u81EA\u52A8', value='auto',
@@ -4577,9 +4395,8 @@ class MainApp:
             line2.pack(fill='x', pady=(1, 3))
             ttk.Label(line2, text='\u672C\u5C42\u5BC6\u7801:', width=10,
                       style='Hint.TLabel').pack(side='left')
-            ttk.Combobox(line2, textvariable=pw,
-                         values=self.passwords.bucket(i) if self.passwords.bucket(i) else [''],
-                         width=12).pack(side='left', fill='x', expand=True, padx=(0, 2))
+            self._password_combobox(line2, pw, width=12).pack(
+                side='left', fill='x', expand=True, padx=(0, 2))
             self.rows.append({'mode': mode, 'ext': ext, 'pw': pw, 'idx': i})
         self._bind_steps_wheel()
 
@@ -4634,7 +4451,7 @@ class MainApp:
             return
         self._pump_running = True
         try:
-            self.root.after(120, self._pump)
+            self._pump_job = self.root.after(120, self._pump)
         except Exception:
             self._pump_running = False
 
@@ -4664,7 +4481,14 @@ class MainApp:
 
     def _pump(self):
         """日志泵：每 120ms 取一次队列，永不自行终止"""
+        self._pump_job = None
         self._pump_running = True
+        if self._closing:
+            if self._worker.is_alive():
+                self._pump_job = self.root.after(120, self._pump)
+            else:
+                self._close_window()
+            return
         try:
             self._drain_log()
         except Exception:
@@ -4680,7 +4504,7 @@ class MainApp:
         finally:
             # 无论成功、异常还是弹窗，都要继续调度
             try:
-                self.root.after(120, self._pump)
+                self._pump_job = self.root.after(120, self._pump)
             except Exception:
                 self._pump_running = False
 
@@ -4725,7 +4549,9 @@ class MainApp:
         self._log(f'大小: {get_file_size_str(os.path.getsize(fp))}')
         self._log(f'路径: {fp}')
         t = sniff_header(fp)
-        if t in DECRYPTION_LABELS:
+        if t == 'pea' and os.name != 'nt':
+            self._log(f'文件头识别: {DECRYPTION_LABELS[t]}，请在 Pea 窗口中输入所需密码。')
+        elif t in DECRYPTION_LABELS:
             self._log(f'文件头识别: {DECRYPTION_LABELS[t]}，请填写本层解密密码。')
         elif Path(fp).suffix.lower().lstrip('.') in DECRYPTION_LABELS and not t:
             self._log('扩展名为加密封装，但未找到支持的文件头。')
@@ -4756,7 +4582,7 @@ class MainApp:
 
     def _start(self):
         self._ensure_pump()      # 万一 after 链意外断掉，这里兜一次
-        if self.busy:
+        if self.busy or self._closing:
             return
         raw = self.file_var.get().strip()
         if not raw:
@@ -4783,14 +4609,10 @@ class MainApp:
         except (ValueError, TypeError):
             messagebox.showerror('错误', '解压层数无效，请选择 1~%d 之间的数字。' % LAYER_MAX)
             return
+        self._save_active_layer_profile()
         self.settings.set('layers', n)
         self.settings.save()
-        typed_pws = {}
-        for row in self.rows:
-            p = row['pw'].get().strip() or None
-            typed_pws[row['idx']] = p
-            if p:
-                self.passwords.remember_typed(row['idx'], p)
+        typed_pws = {row['idx']: row['pw'].get() or None for row in self.rows}
 
         modes = {row['idx']: (row['mode'].get(), row['ext'].get()) for row in self.rows}
         outdir = self._resolve_outdir(fp)
@@ -4811,18 +4633,16 @@ class MainApp:
         self.done_ev.clear()
         self.result = None
 
-        self._log('已提前记忆各层填写的密码。')
         self._log('')
         self._log('=' * 62)
         self._log(f'任务: {os.path.basename(fp)}（计划 {n} 层）')
         self._log(f'输出根目录: {outdir}')
         self._log('任务已在后台启动，界面可正常操作...')
 
-        worker = threading.Thread(
-            target=self._work,
-            args=(fp, outdir, n, typed_pws, modes),
-            daemon=True)
-        worker.start()
+        delete_final_jpg = bool(self.delete_final_jpg_var.get())
+        self._worker = threading.Thread(
+            target=self._work, args=(fp, outdir, n, typed_pws, modes, delete_final_jpg))
+        self._worker.start()
 
     def _resolve_outdir(self, source_file):
         custom = self.outdir_var.get().strip()
@@ -4865,7 +4685,7 @@ class MainApp:
             self.root.after(0, lambda: self.progress_label.set(
                 f'第 {step}/{total} 层 — {base} {pct:.0f}%'))
 
-    def _work(self, fp, outdir, n, typed_pws, modes):
+    def _work(self, fp, outdir, n, typed_pws, modes, delete_final_jpg=False):
         res = {'ok': 0, 'total': n, 'open_dir': None, 'error': None, 'cancelled': False}
         try:
             current = fp
@@ -4919,7 +4739,8 @@ class MainApp:
             # 任务跑完（含提前终止）后按设置清理中间层 / 整理最终输出
             self._cleanup_layers(layer_dirs, res, outdir)
             if res.get('open_dir'):
-                organized = self._organize_final_output(res['open_dir'], outdir, res)
+                organized = self._organize_final_output(
+                    res['open_dir'], outdir, res, delete_jpg=delete_final_jpg)
                 if organized:
                     res['open_dir'] = organized
         except AppError as e:
@@ -4942,21 +4763,9 @@ class MainApp:
             log_path = self._save_disk_log()
             if log_path:
                 self._log(f'日志已保存: {log_path}')
-            # v3.2: 重置文件进度条
-            # 改动(FIX-C4)：原实现这两个 root.after 在 done_ev.set() 之前，
-            # 若主窗口正在销毁/关闭，after() 会抛
-            #   RuntimeError: main thread is not in main loop
-            # 一旦抛出，done_ev.set() 永不执行 → _pump 永远等 → 界面卡在
-            # "取消中..."（正是用户遇到的现象）。
-            # 改为：先 set done_ev（保证 UI 一定收到"完成"信号），
-            # 再尽力重置进度条，失败也不影响收尾。
             self.result = res
             self.done_ev.set()
-            try:
-                self.root.after(0, lambda: self.file_progress_var.set(0))
-                self.root.after(0, lambda: self.file_progress_label.set(''))
-            except Exception as _e:
-                logging.debug('重置进度条失败（窗口可能已关闭）: %s', _e)
+
 
     def _learn_ratio(self, archive, out_layer):
         """记录本层实际压缩比，下次据此把 GUI 引擎的进度估算得更准"""
@@ -5033,7 +4842,11 @@ class MainApp:
         dest = unique_dirpath(outdir, f'{stem}_解压{step}')
         label = DECRYPTION_LABELS[fmt]
         self._log(f'  识别到 {label}，正在解密并校验完整性…')
-        self._update_file_progress(0, '', f'{label} 解密中…')
+        status = f'{label} 解密中…'
+        if fmt == 'pea' and os.name != 'nt':
+            status = '如弹出 Pea 窗口，请在其中填写密码。'
+            self._log(f'  {status}')
+        self._update_file_progress(0, '', status)
 
         def stage_input(source, staged):
             try:
@@ -5051,8 +4864,8 @@ class MainApp:
                 'start': ErrorCode.PROCESS_START_FAILED,
             }.get(exc.kind, ErrorCode.DECRYPTION_FAILED)
             raise AppError(code, str(exc)) from None
-        if password:
-            self.passwords.record_success(step, password)
+        if fmt == 'enc' and password:
+            self.passwords.record_success(password)
         self._update_file_progress(100, '', f'{label} 解密完成')
         return files, dest
 
@@ -5165,7 +4978,7 @@ class MainApp:
             ratio_hint=float(self.settings.get('ratio_hint') or 3.0),
         )
 
-        for p in self.passwords.candidates_for(step, pw):
+        for p in self.passwords.candidates_for(pw):
             if self.cancel_event.is_set():
                 raise AppError(ErrorCode.CANCELLED)
             try:
@@ -5188,7 +5001,7 @@ class MainApp:
                 self.root.after(0, lambda: self.file_progress_label.set('解压完成 ✓'))
 
                 if p:
-                    self.passwords.record_success(step, p)
+                    self.passwords.record_success(p)
                     self._log('  密码正确（已记入本层记忆）。')
                 return files
             except AppError as e:
@@ -5208,6 +5021,8 @@ class MainApp:
         raise AppError(ErrorCode.PASSWORD_WRONG, f'第{step}层所有密码均不正确')
 
     def _finish(self, res):
+        self.file_progress_var.set(0)
+        self.file_progress_label.set('')
         self.busy = False
         self.go_btn.configure(state='normal')
         self.cancel_btn.configure(state='disabled')
