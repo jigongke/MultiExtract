@@ -200,7 +200,7 @@ class Workspace:
         if os.name == "nt":
             header = ttk.Frame(self.top, padding=(14, 3))
             header.pack(fill="x")
-            title = ttk.Label(header, text="多层解压工具", style="Step.TLabel")
+            title = ttk.Label(header, text="破壳解压", style="Step.TLabel")
             title.pack(side="left")
             install_window_chrome(app, self.top, header, title, action)
             ttk.Separator(self.top).pack(fill="x")
@@ -222,7 +222,7 @@ class Workspace:
         rail.pack_propagate(False)
         rail.pack(side="left", fill="y")
         ttk.Label(rail, text="MultiExtract", style="WorkspaceBrand.TLabel").pack(anchor="w")
-        ttk.Label(rail, text="多层解压工具", style="WorkspaceRail.TLabel").pack(
+        ttk.Label(rail, text="破壳解压", style="WorkspaceRail.TLabel").pack(
             anchor="w", pady=(1, 20))
         self.choose = action(rail, "＋  新建任务", app._browse_file, "WorkspaceHistory.TButton")
         self.choose.pack(fill="x")

@@ -45,7 +45,7 @@ if os.name == 'nt':
             pass
 
 import tkinter as tk
-# 内嵌图标（由 tools/make_icon.py 生成）；缺失时程序照常运行
+# 应用图标；缺失时程序照常运行
 try:
     import app_icon as app_icon_mod
 except Exception:
@@ -60,7 +60,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 #  常量
 # ============================================================
 APP_VERSION = "3.5.6"
-APP_TITLE = f"多层解压工具 v{APP_VERSION}"
+APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
 ARCHIVE_EXTS = ('.zip', '.rar', '.7z')
@@ -2230,7 +2230,7 @@ class SettingsWindow:
 
         pv = ttk.LabelFrame(f, text='预览', padding=8)
         pv.grid(row=5, column=0, columnspan=3, sticky='ew', pady=(6, 0))
-        self.font_preview = tk.Label(pv, text='多层解压工具 v3.4  ·  MultiExtract 0123456789',
+        self.font_preview = tk.Label(pv, text=f'{APP_TITLE}  ·  MultiExtract 0123456789',
                                      anchor='w', justify='left', padx=6, pady=10)
         self.font_preview.pack(fill='x')
         self.font_preview_log = tk.Label(pv, text='[日志] 第 1/3 层  已解压 128.4 MB | 12.6 MB/s | 剩余 8秒',
