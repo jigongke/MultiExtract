@@ -54,12 +54,13 @@ except Exception:
 from tkinter import ttk, filedialog, messagebox
 
 from modern_ui import Workspace, apply_style
+from password_vault import PasswordKeeper
 from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_container, encrypted_format
 
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.7"
+APP_VERSION = "3.5.8"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -1154,159 +1155,6 @@ class EngineManager:
             raise AppError(ErrorCode.EXTRACT_NO_OUTPUT,
                            f'{os.path.basename(exe)} 未产出任何文件')
         return files
-
-
-# ============================================================
-#  五、密码记忆（来自 v2.9，加密存储）
-# ============================================================
-def _dpapi_encrypt(plain: str, *, allow_fallback=True) -> str:
-    """使用 Windows DPAPI 加密；失败则 base64 混淆"""
-    if os.name == 'nt':
-        try:
-            import ctypes.wintypes
-            blob_in = ctypes.create_string_buffer(plain.encode('utf-16-le') + b'\x00\x00')
-            class DATA_BLOB(ctypes.Structure):
-                _fields_ = [('cbData', ctypes.wintypes.DWORD),
-                            ('pbData', ctypes.POINTER(ctypes.c_char))]
-            din = DATA_BLOB(len(plain.encode('utf-16-le')) + 2,
-                            ctypes.cast(blob_in, ctypes.POINTER(ctypes.c_char)))
-            dout = DATA_BLOB()
-            if ctypes.windll.crypt32.CryptProtectData(
-                    ctypes.byref(din), None, None, None, None, 0, ctypes.byref(dout)):
-                data = ctypes.string_at(dout.pbData, dout.cbData)
-                ctypes.windll.kernel32.LocalFree(dout.pbData)
-                return 'dpapi:' + base64.b64encode(data).decode()
-        except Exception:
-            pass
-    if allow_fallback:
-        return 'b64:' + base64.b64encode(plain.encode()).decode()
-    raise OSError('Windows DPAPI 加密失败')
-
-def _dpapi_decrypt(stored: str) -> str:
-    try:
-        if stored.startswith('dpapi:'):
-            import ctypes.wintypes
-            raw = base64.b64decode(stored[6:])
-            buf = ctypes.create_string_buffer(raw)
-            class DATA_BLOB(ctypes.Structure):
-                _fields_ = [('cbData', ctypes.wintypes.DWORD),
-                            ('pbData', ctypes.POINTER(ctypes.c_char))]
-            din = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-            dout = DATA_BLOB()
-            if ctypes.windll.crypt32.CryptUnprotectData(
-                    ctypes.byref(din), None, None, None, None, 0, ctypes.byref(dout)):
-                out = ctypes.string_at(dout.pbData, dout.cbData)
-                ctypes.windll.kernel32.LocalFree(dout.pbData)
-                return out.decode('utf-16-le')[:-1]
-            return ''
-        if stored.startswith('b64:'):
-            return base64.b64decode(stored[4:]).decode()
-    except Exception:
-        pass
-    return stored  # 旧版明文兼容
-
-
-class PasswordKeeper:
-    def __init__(self):
-        base = os.environ.get('APPDATA') or str(Path.home())
-        self.dir = Path(base) / 'MultiExtract'
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.file = self.dir / 'passwords.json'
-        self.buckets = {}
-        self._load()
-
-    def _load(self):
-        try:
-            if self.file.exists():
-                d = json.loads(self.file.read_text(encoding='utf-8'))
-                if isinstance(d, dict):
-                    self.buckets = {str(k): [_dpapi_decrypt(x) for x in v if isinstance(x, str)]
-                                    for k, v in d.items() if isinstance(v, list)}
-                elif isinstance(d, list):
-                    self.buckets['1'] = [_dpapi_decrypt(x) for x in d if isinstance(x, str)]
-        except Exception:
-            pass
-
-    def _persist(self):
-        try:
-            enc = {k: [_dpapi_encrypt(x) for x in v]
-                   for k, v in self.buckets.items()}
-            self.file.write_text(json.dumps(enc, ensure_ascii=False), encoding='utf-8')
-        except Exception:
-            pass
-
-    def remember_typed(self, step, pw):
-        if not pw:
-            return
-        key = str(step)
-        if key not in self.buckets:
-            self.buckets[key] = []
-        if pw not in self.buckets[key]:
-            self.buckets[key].append(pw)
-            self.buckets[key] = self.buckets[key][:50]
-            self._persist()
-
-    def record_success(self, step, pw):
-        if not pw:
-            return
-        key = str(step)
-        if key not in self.buckets:
-            self.buckets[key] = []
-        if pw in self.buckets[key]:
-            self.buckets[key].remove(pw)
-        self.buckets[key].insert(0, pw)
-        self.buckets[key] = self.buckets[key][:50]
-        self._persist()
-
-    def bucket(self, step):
-        return self.buckets.get(str(step), []).copy()
-
-    def default_for(self, step):
-        b = self.bucket(step)
-        return b[0] if b else ''
-
-    def layer_profile(self, count):
-        try:
-            path = self.dir / f'layer_passwords_{count}.dpapi'
-            stored = path.read_text(encoding='utf-8')
-            if not stored.startswith('dpapi:'):
-                return None
-            passwords = json.loads(_dpapi_decrypt(stored))
-            if isinstance(passwords, list) and len(passwords) == count:
-                if all(isinstance(password, str) for password in passwords):
-                    return passwords
-        except (OSError, ValueError):
-            pass
-        return None
-
-    def save_layer_profile(self, count, passwords):
-        try:
-            path = self.dir / f'layer_passwords_{count}.dpapi'
-            protected = _dpapi_encrypt(json.dumps(passwords, ensure_ascii=False), allow_fallback=False)
-            with tempfile.NamedTemporaryFile(dir=self.dir, delete=False, mode='w',
-                                             encoding='utf-8') as pending:
-                temp_path = Path(pending.name)
-                try:
-                    pending.write(protected)
-                    pending.close()
-                    temp_path.replace(path)
-                finally:
-                    pending.close()
-                    temp_path.unlink(missing_ok=True)
-            return True
-        except (OSError, ValueError):
-            return False
-
-    def candidates_for(self, step, typed):
-        out = []
-        if typed:
-            out.append(typed)
-        for p in self.bucket(step):
-            if p not in out:
-                out.append(p)
-        if not out:
-            out = [None]
-        return out
 
 
 # ============================================================
@@ -3248,7 +3096,7 @@ class MainApp:
                 pass
         self.settings = Settings()
         self.settings.update({'theme': 'light', 'image_blend': 0, 'font_ui': 'Microsoft YaHei UI', 'font_ui_size': 10, 'font_ui_bold': False})
-        self.passwords = PasswordKeeper()
+        self.passwords = PasswordKeeper(LAYER_MAX)
         self.engine = EngineManager(pref=self.settings.get('engine_pref', 'auto'),
                                     manual_path=str(self.settings.get('engine') or ''))
         self.busy = False
@@ -3855,7 +3703,7 @@ class MainApp:
         self._drawer_log_open = False
 
         self._layer_vars_by_count = {}
-        self._saved_layer_passwords = {}
+        self._saved_layer_profiles = {}
         self._load_layer_profile(self.cnt.get())
 
     def _dpi_factor(self):
@@ -4494,27 +4342,40 @@ class MainApp:
     def _load_layer_profile(self, count):
         self._active_layer_count = count
         if count not in self._layer_vars_by_count:
-            passwords = self.passwords.layer_profile(count)
-            if passwords is None:
-                passwords = [self.passwords.default_for(index) for index in range(1, count + 1)]
-            self._saved_layer_passwords[count] = passwords
+            profile = self.passwords.layer_profile(count)
+            if profile is None:
+                profile = [(self.passwords.default_for(index), 'auto', 'zip')
+                           for index in range(1, count + 1)]
+            self._saved_layer_profiles[count] = profile
             self._layer_vars_by_count[count] = {
-                index: {'mode': tk.StringVar(value='auto'),
-                        'ext': tk.StringVar(value='zip'),
+                index: {'mode': tk.StringVar(value=mode),
+                        'ext': tk.StringVar(value=extension),
                         'pw': tk.StringVar(value=password)}
-                for index, password in enumerate(passwords, 1)
+                for index, (password, mode, extension) in enumerate(profile, 1)
             }
         self._row_vars = self._layer_vars_by_count[count]
 
-    def _save_active_layer_profile(self):
+    def _save_active_layer_profile(self, *, force=False):
         count = self._active_layer_count
-        passwords = [slot['pw'].get() for slot in self._row_vars.values()]
-        if passwords == self._saved_layer_passwords[count]:
-            return
-        if self.passwords.save_layer_profile(count, passwords):
-            self._saved_layer_passwords[count] = passwords
-        else:
-            self._log('当前密码配置无法加密保存，本次会话内仍可切换使用。')
+        profile = [(slot['pw'].get(), slot['mode'].get(), slot['ext'].get())
+                   for slot in self._row_vars.values()]
+        if not force and profile == self._saved_layer_profiles[count]:
+            return True
+        if self.passwords.save_layer_profile(count, profile):
+            self._saved_layer_profiles[count] = profile
+            return True
+        self._log('当前层数存档无法加密保存，本次会话内仍可切换使用。')
+        return False
+
+    def _password_choices(self):
+        values = self.passwords.choices()
+        drafts = (slot['pw'].get() for slot in self._row_vars.values())
+        return list(dict.fromkeys([*values, *(password for password in drafts if password)]))
+
+    def _password_combobox(self, parent, variable, **options):
+        field = ttk.Combobox(parent, textvariable=variable, values=self._password_choices(), **options)
+        field.configure(postcommand=lambda: field.configure(values=self._password_choices()))
+        return field
 
     def _rebuild_steps(self):
         if self.workspace is not None:
@@ -4550,9 +4411,8 @@ class MainApp:
             line2.pack(fill='x', pady=(1, 3))
             ttk.Label(line2, text='\u672C\u5C42\u5BC6\u7801:', width=10,
                       style='Hint.TLabel').pack(side='left')
-            ttk.Combobox(line2, textvariable=pw,
-                         values=self.passwords.bucket(i) if self.passwords.bucket(i) else [''],
-                         width=12).pack(side='left', fill='x', expand=True, padx=(0, 2))
+            self._password_combobox(line2, pw, width=12).pack(
+                side='left', fill='x', expand=True, padx=(0, 2))
             self.rows.append({'mode': mode, 'ext': ext, 'pw': pw, 'idx': i})
         self._bind_steps_wheel()
 
@@ -4768,12 +4628,7 @@ class MainApp:
         self._save_active_layer_profile()
         self.settings.set('layers', n)
         self.settings.save()
-        typed_pws = {}
-        for row in self.rows:
-            p = row['pw'].get() or None
-            typed_pws[row['idx']] = p
-            if p:
-                self.passwords.remember_typed(row['idx'], p)
+        typed_pws = {row['idx']: row['pw'].get() or None for row in self.rows}
 
         modes = {row['idx']: (row['mode'].get(), row['ext'].get()) for row in self.rows}
         outdir = self._resolve_outdir(fp)
@@ -4794,7 +4649,6 @@ class MainApp:
         self.done_ev.clear()
         self.result = None
 
-        self._log('已提前记忆各层填写的密码。')
         self._log('')
         self._log('=' * 62)
         self._log(f'任务: {os.path.basename(fp)}（计划 {n} 层）')
@@ -5024,7 +4878,7 @@ class MainApp:
             }.get(exc.kind, ErrorCode.DECRYPTION_FAILED)
             raise AppError(code, str(exc)) from None
         if fmt == 'enc' and password:
-            self.passwords.record_success(step, password)
+            self.passwords.record_success(password)
         self._update_file_progress(100, '', f'{label} 解密完成')
         return files, dest
 
@@ -5137,7 +4991,7 @@ class MainApp:
             ratio_hint=float(self.settings.get('ratio_hint') or 3.0),
         )
 
-        for p in self.passwords.candidates_for(step, pw):
+        for p in self.passwords.candidates_for(pw):
             if self.cancel_event.is_set():
                 raise AppError(ErrorCode.CANCELLED)
             try:
@@ -5160,7 +5014,7 @@ class MainApp:
                 self.root.after(0, lambda: self.file_progress_label.set('解压完成 ✓'))
 
                 if p:
-                    self.passwords.record_success(step, p)
+                    self.passwords.record_success(p)
                     self._log('  密码正确（已记入本层记忆）。')
                 return files
             except AppError as e:

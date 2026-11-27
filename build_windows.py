@@ -12,7 +12,7 @@ from PyInstaller.utils.win32 import versioninfo
 
 ROOT = Path(__file__).resolve().parent
 NAME = '破壳解压'
-VERSION = '3.5.7'
+VERSION = '3.5.8'
 PRODUCT = f'{NAME}v{VERSION}'
 
 

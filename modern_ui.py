@@ -290,19 +290,23 @@ class Workspace:
         self.fit_label(source, var=app.file_var, text="或拖入文件", chars=24,
                        style="WorkspaceCard.TLabel").pack(side="left", expand=True, fill="x")
 
-        commands = ttk.Frame(card, style="WorkspaceRail.TFrame")
-        commands.pack(fill="x")
-        ttk.Label(commands, text="解压层数", style="WorkspaceCard.TLabel").pack(side="left")
+        presets = ttk.Frame(card, style="WorkspaceRail.TFrame")
+        presets.pack(fill="x", pady=(0, 6))
+        ttk.Label(presets, text="层数存档", style="WorkspaceCard.TLabel").pack(side="left")
         self.layer_buttons = {}
         for choice in self.layer_choices:
             count = int(choice)
-            button = action(commands, choice, lambda n=count: self.select_layer_count(n),
+            button = action(presets, "", lambda n=count: self.select_layer_count(n),
                             "WorkspaceCardAction.TButton")
-            button.configure(width=2)
+            button.configure(width=6)
             button.pack(side="left", padx=(4, 0))
             self.layer_buttons[count] = button
-        action(commands, "解压选项", self.toggle_options, "WorkspaceCardAction.TButton").pack(
-            side="left", padx=(8, 0))
+        self.save_preset = action(presets, "保存当前档", self.save_layer_preset, "WorkspaceCardAction.TButton")
+        self.save_preset.pack(side="left", padx=(8, 0))
+
+        commands = ttk.Frame(card, style="WorkspaceRail.TFrame")
+        commands.pack(fill="x")
+        action(commands, "解压选项", self.toggle_options, "WorkspaceCardAction.TButton").pack(side="left")
         preference = ttk.Combobox(commands, textvariable=app.pref_var, state="readonly",
                                   width=9, style="WorkspaceCard.TCombobox",
                                   values=("自动检测", "WinRAR", "7-Zip", "Bandizip"))
@@ -328,6 +332,12 @@ class Workspace:
             self.app.cnt.set(count)
             self.app._on_layers_change()
             self.update_actions()
+
+    def save_layer_preset(self):
+        if self.app._save_active_layer_profile(force=True):
+            self.update_actions()
+        else:
+            self.toggle_logs(show=True)
 
     def path_option(self, caption, variable, browse, change=None, clear=None):
         row = ttk.Frame(self.options, style="WorkspaceRail.TFrame")
@@ -365,8 +375,8 @@ class Workspace:
             ttk.Combobox(details, textvariable=slot["ext"], values=("zip", "rar", "7z"),
                          state="readonly", width=4, style="Workspace.TCombobox").pack(side="left")
             ttk.Label(details, text="密码（选填）").pack(side="left", padx=(8, 3))
-            ttk.Combobox(details, textvariable=slot["pw"], values=app.passwords.bucket(index),
-                         width=10, style="Workspace.TCombobox").pack(side="left", fill="x", expand=True)
+            app._password_combobox(details, slot["pw"], width=10,
+                                    style="Workspace.TCombobox").pack(side="left", fill="x", expand=True)
             if index in self.open_layers:
                 details.pack(fill="x")
             app.rows.append({"idx": index, **slot})
@@ -402,10 +412,11 @@ class Workspace:
         for index, header in enumerate(self.layer_controls, 1):
             self.layer_label(header, index)
 
-    def toggle_logs(self):
+    def toggle_logs(self, *, show=False):
         if self.logs.winfo_manager():
-            self.logs.pack_forget()
-            self.log_button.configure(text="运行日志", style="WorkspaceAction.TButton")
+            if not show:
+                self.logs.pack_forget()
+                self.log_button.configure(text="运行日志", style="WorkspaceAction.TButton")
             return
         self.logs.pack(fill="both", expand=True, pady=(10, 0))
         self.log_button.configure(text="收起日志", style="WorkspaceSelected.TButton")
@@ -474,8 +485,10 @@ class Workspace:
             app.go_btn.configure(state="normal" if app.file_var.get() else "disabled")
         for count, button in self.layer_buttons.items():
             style = "WorkspaceSelected.TButton" if count == app.cnt.get() else "WorkspaceCardAction.TButton"
-            button.configure(state="disabled" if app.busy else "normal", style=style)
-        for control in (self.choose, self.source_picker, *self.history_controls):
+            saved = " ✓" if app.passwords.has_saved_preset(count) else ""
+            button.configure(text=f"{count} 层{saved}", state="disabled" if app.busy else "normal",
+                             style=style)
+        for control in (self.choose, self.source_picker, self.save_preset, *self.history_controls):
             control.configure(state="disabled" if app.busy else "normal")
 
     def progress_changed(self, *_):
