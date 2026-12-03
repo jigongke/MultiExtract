@@ -7,6 +7,8 @@ from tkinter import ttk
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x80
 WS_EX_APPWINDOW = 0x40000
+WM_NCLBUTTONDOWN = 0x00A1
+HTCAPTION = 2
 
 
 class MonitorInfo(ctypes.Structure):
@@ -26,8 +28,10 @@ def install_window_chrome(app, shell, header, title, button):
     win.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
     win.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_long)
     win.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
-    win.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                                  ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    win.ReleaseCapture.argtypes = ()
+    win.ReleaseCapture.restype = wintypes.BOOL
+    win.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    win.PostMessageW.restype = wintypes.BOOL
     win.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     win.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
     win.MonitorFromWindow.restype = wintypes.HMONITOR
@@ -37,6 +41,8 @@ def install_window_chrome(app, shell, header, title, button):
     pointer = None
     pending = None
     restore_rect = None
+    caption_press = None
+    drag_threshold = max(3, round(root.winfo_fpixels("2p")))
 
     def register_taskbar():
         nonlocal hwnd
@@ -60,7 +66,8 @@ def install_window_chrome(app, shell, header, title, button):
         root.update_idletasks()
 
     def maximize(_event=None):
-        nonlocal restore_rect
+        nonlocal restore_rect, caption_press
+        caption_press = None
         if not hwnd:
             return "break"
         if restore_rect is not None:
@@ -77,7 +84,35 @@ def install_window_chrome(app, shell, header, title, button):
             maximize_button.configure(text="❐")
         return "break"
 
-    def begin(event, edge=""):
+    def prepare_move(event):
+        nonlocal caption_press
+        if hwnd and restore_rect is None:
+            caption_press = (event.x_root, event.y_root)
+        return "break"
+
+    def drag_caption(event):
+        nonlocal caption_press
+        if caption_press is None:
+            return "break"
+        x, y = event.x_root, event.y_root
+        start_x, start_y = caption_press
+        if max(abs(x - start_x), abs(y - start_y)) < drag_threshold:
+            return "break"
+        caption_press = None
+        # Let Windows move the existing window surface in its native drag loop.
+        # Tk keeps layout ownership for edge and corner sizing.
+        # Queue the message so the native move loop starts outside the Tk callback.
+        win.ReleaseCapture()
+        screen_point = (x & 0xFFFF) | ((y & 0xFFFF) << 16)
+        win.PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, screen_point)
+        return "break"
+
+    def end_caption(_event):
+        nonlocal caption_press
+        caption_press = None
+        return "break"
+
+    def begin(event, edge):
         nonlocal gesture, pointer
         if not hwnd or restore_rect is not None:
             return "break"
@@ -95,9 +130,6 @@ def install_window_chrome(app, shell, header, title, button):
         edge, origin, start, (min_width, min_height) = gesture
         rect = wintypes.RECT(origin.left, origin.top, origin.right, origin.bottom)
         dx, dy = pointer[0] - start[0], pointer[1] - start[1]
-        if not edge:
-            win.SetWindowPos(hwnd, None, rect.left + dx, rect.top + dy, 0, 0, 0x15)
-            return
         if "w" in edge:
             rect.left = min(rect.left + dx, rect.right - min_width)
         elif "e" in edge:
@@ -113,7 +145,7 @@ def install_window_chrome(app, shell, header, title, button):
         if gesture is not None:
             pointer = (event.x_root, event.y_root)
             if pending is None:
-                pending = shell.after(8, update_gesture)
+                pending = shell.after(16, update_gesture)
         return "break"
 
     def end(event):
@@ -164,15 +196,17 @@ def install_window_chrome(app, shell, header, title, button):
 
     def remove_grips(event):
         if event.widget is shell:
+            if pending is not None:
+                shell.after_cancel(pending)
             for grip in grips:
                 if grip.winfo_exists():
                     grip.destroy()
 
     shell.bind("<Destroy>", remove_grips, add="+")
     for widget in (header, title):
-        widget.bind("<ButtonPress-1>", begin)
-        widget.bind("<B1-Motion>", motion)
-        widget.bind("<ButtonRelease-1>", end)
+        widget.bind("<ButtonPress-1>", prepare_move)
+        widget.bind("<B1-Motion>", drag_caption)
+        widget.bind("<ButtonRelease-1>", end_caption)
         widget.bind("<Double-Button-1>", maximize)
     root.overrideredirect(True)
     shell.after_idle(register_taskbar)

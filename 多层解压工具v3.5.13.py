@@ -55,12 +55,13 @@ from tkinter import ttk, filedialog, messagebox
 
 from modern_ui import Workspace, apply_style
 from password_vault import PasswordKeeper
+from task_history import TaskHistory
 from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_container, encrypted_format
 
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.10"
+APP_VERSION = "3.5.13"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -2850,7 +2851,8 @@ ERROR_FAQ_TEXT = r"""【错误码速查】
 Ctrl+O    打开文件
 Ctrl+,    打开设置（主题 / 字体 / 背景图）
 Ctrl+Q    退出程序
-Enter     开始解压
+Ctrl+Enter 开始解压（在输入框内也可用）
+Enter     在输入框外开始解压
 Esc       取消解压
 
 【常见问题 FAQ】
@@ -3105,11 +3107,12 @@ class MainApp:
         self.settings_window = None
         self.engine_picker = None
         self.workspace = None
-        self._workspace_history = {}
-        self._workspace_results = {}
+        self.task_history = TaskHistory(app_data_dir() / 'task_history.sqlite3')
         self._active_source = None
 
         self.logq = queue.Queue()
+        if self.task_history.storage_error:
+            self._log('无法读取任务历史，暂时只显示本次记录。')
         self.done_ev = threading.Event()
         self.result = None
         self._worker = None
@@ -3173,7 +3176,15 @@ class MainApp:
         self.root.bind('<Control-comma>', lambda e: self.open_settings('theme'))
         self.root.bind('<F1>', lambda e: self._show_error_help())
         self.root.bind('<Escape>', lambda e: self._cancel() if self.busy else None)
-        self.root.bind('<Return>', lambda e: self._start())
+        self.root.bind('<Return>', self._on_start_key)
+        self.root.bind('<Control-Return>', self._on_start_key)
+
+    def _on_start_key(self, event):
+        editable = ('Entry', 'TEntry', 'Text', 'TCombobox', 'Listbox', 'Spinbox', 'TSpinbox')
+        if not event.state & 0x4 and event.widget.winfo_class() in editable:
+            return
+        self._start()
+        return 'break'
 
     # ---------------- 引擎配置 ----------------
     def _load_engine_cfg(self):
@@ -3611,6 +3622,8 @@ class MainApp:
         self._close_window()
 
     def _close_window(self):
+        if self._active_source and self.done_ev.is_set() and self.result is not None:
+            self.task_history.finish(self._active_source, self.result)
         if self._pump_job is not None:
             self.root.after_cancel(self._pump_job)
             self._pump_job = None
@@ -4531,19 +4544,26 @@ class MainApp:
             self.outdir_var.set(os.path.abspath(d))
             self.outdir_hint.set(f'当前：{d}')
 
-    def _load_file(self, fp):
+    def _load_file(self, fp, *, from_history=False):
         if not fp or self.busy:
             return
         fp = os.path.abspath(fp)
-        if not os.path.isfile(fp):
+        exists = os.path.isfile(fp)
+        if not exists and not from_history:
             messagebox.showwarning('提示', f'文件不存在:\n{fp}')
             return
+        new_source = fp not in self.task_history
+        fp = self.task_history.remember(fp)
         self.file_var.set(fp)
-        if not self._workspace_results.get(fp):
-            self.progress_var.set(0)
-            self.file_progress_var.set(0)
-            self.progress_label.set('就绪')
-            self.file_progress_label.set('')
+        result = self.task_history.result(fp)
+        self._show_task_result(result)
+        if from_history:
+            if not exists:
+                self.progress_label.set('源文件已移走')
+            return
+        if self.workspace is not None and new_source and not result:
+            self.workspace.set_layer_open(1, True)
+            self.workspace.scroll.canvas.yview_moveto(0)
         self._log('')
         self._log(f'文件: {os.path.basename(fp)}')
         self._log(f'大小: {get_file_size_str(os.path.getsize(fp))}')
@@ -4622,7 +4642,7 @@ class MainApp:
         self.go_btn.configure(state='disabled')
         self.cancel_btn.configure(state='normal')
         self._active_source = fp
-        self._workspace_results.pop(fp, None)
+        self.task_history.begin(fp)
         self._cur_step = 0
         self._cur_total = n
         self._cur_status = '准备中'
@@ -4642,6 +4662,10 @@ class MainApp:
         delete_final_jpg = bool(self.delete_final_jpg_var.get())
         self._worker = threading.Thread(
             target=self._work, args=(fp, outdir, n, typed_pws, modes, delete_final_jpg))
+        if self.workspace is not None:
+            self.workspace.update_history()
+            self.workspace.update_actions()
+            self.workspace.update_result()
         self._worker.start()
 
     def _resolve_outdir(self, source_file):
@@ -4731,6 +4755,8 @@ class MainApp:
                         break
                     self._log(f'错误: {e}')
                     res['error'] = str(e)
+                    if e.code in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED):
+                        res['password_layer'] = step_i
                     break
                 except Exception as e:
                     self._log(f'错误: [未分类] {e}')
@@ -5020,26 +5046,39 @@ class MainApp:
                 raise
         raise AppError(ErrorCode.PASSWORD_WRONG, f'第{step}层所有密码均不正确')
 
-    def _finish(self, res):
+    def _show_task_result(self, res):
         self.file_progress_var.set(0)
         self.file_progress_label.set('')
+        if res is None:
+            self.progress_var.set(0)
+            status = '就绪'
+        elif res.get('cancelled') or res.get('error'):
+            self.progress_var.set(res['ok'] / max(1, res['total']) * 100)
+            status = '已取消' if res.get('cancelled') else '解压失败'
+            if res.get('password_layer'):
+                status = f"第 {res['password_layer']} 层需要核对密码"
+        else:
+            self.progress_var.set(100)
+            ok, total = res['ok'], res['total']
+            status = f'完成 {ok}/{total} 层'
+            if ok < total:
+                status += ' · 未发现下一层'
+        self.progress_label.set(status)
+
+    def _finish(self, res):
         self.busy = False
         self.go_btn.configure(state='normal')
         self.cancel_btn.configure(state='disabled')
         if self._active_source:
-            self._workspace_results[self._active_source] = dict(res)
-        if not res.get('cancelled'):
-            self.progress_var.set(res['ok'] / max(1, res['total']) * 100)
+            self.task_history.finish(self._active_source, res)
+        self._show_task_result(res)
         if self.workspace is not None:
-            if res.get('cancelled'):
-                status = '已取消'
+            self.workspace.update_actions()
+            self.workspace.update_result()
+            if res.get('password_layer'):
+                self.workspace.focus_layer_password(res['password_layer'])
             elif res.get('error'):
-                status = '解压失败'
-                if not self.workspace.logs.winfo_manager():
-                    self.workspace.toggle_logs()
-            else:
-                status = f"完成 {res['ok']}/{res['total']} 层"
-            self.progress_label.set(status)
+                self.workspace.toggle_logs(show=True)
             self.result = None
             self.done_ev.clear()
             return

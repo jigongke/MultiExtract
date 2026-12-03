@@ -1,5 +1,6 @@
 """Main workspace widgets for MultiExtract."""
 import os
+from datetime import datetime
 from window_chrome import install_window_chrome
 from pathlib import Path
 import tkinter as tk
@@ -16,6 +17,11 @@ def apply_style(app):
     ink = palette["fg"]
     muted = palette["muted"]
     style.configure("WorkspaceRail.TFrame", background=panel)
+    style.configure("WorkspaceHistory.Treeview", background=panel, fieldbackground=panel,
+                    foreground=ink, borderwidth=0, rowheight=round(24 * app._dpi_factor()))
+    style.map("WorkspaceHistory.Treeview",
+              background=[("selected", palette["select_bg"])],
+              foreground=[("selected", palette["select_fg"])])
     style.configure("WorkspaceSource.TLabel", background=panel, foreground=ink, font=("Microsoft YaHei UI", 11, "bold"))
     style.configure("WorkspaceRail.TLabel", background=panel, foreground=muted)
     style.configure("WorkspaceTitle.TLabel", background=background, foreground=ink,
@@ -193,10 +199,12 @@ class Workspace:
         app.top = self.top
         self.top.pack(fill="both", expand=True)
         self.top.bind("<Destroy>", self.remove_traces, add="+")
-        self.history_controls = []
+        self._history_paths = []
         self.layer_controls = []
+        self.layer_details = []
+        self.layer_passwords = []
+        self._last_progress_step = None
         self.source_title = tk.StringVar(master=app.root)
-        self.result_path = tk.StringVar(master=app.root)
         if os.name == "nt":
             header = ttk.Frame(self.top, padding=(14, 3))
             header.pack(fill="x")
@@ -218,7 +226,7 @@ class Workspace:
 
     def build_rail(self):
         app = self.app
-        rail = ttk.Frame(self.shell, style="WorkspaceRail.TFrame", padding=(14, 15), width=158)
+        rail = ttk.Frame(self.shell, style="WorkspaceRail.TFrame", padding=(12, 15), width=178)
         rail.pack_propagate(False)
         rail.pack(side="left", fill="y")
         ttk.Label(rail, text="MultiExtract", style="WorkspaceBrand.TLabel").pack(anchor="w")
@@ -226,14 +234,23 @@ class Workspace:
             anchor="w", pady=(1, 20))
         self.choose = action(rail, "＋  新建任务", app._browse_file, "WorkspaceHistory.TButton")
         self.choose.pack(fill="x")
-        ttk.Label(rail, text="本次任务记录", style="WorkspaceRail.TLabel").pack(
+        ttk.Label(rail, text="历史任务", style="WorkspaceRail.TLabel").pack(
             anchor="w", pady=(20, 6))
-        self.history = ttk.Frame(rail, style="WorkspaceRail.TFrame")
-        self.history.pack(fill="x")
         footer = ttk.Frame(rail, style="WorkspaceRail.TFrame")
         footer.pack(side="bottom", fill="x")
         action(footer, "设置", app.open_settings, "WorkspaceHistory.TButton").pack(fill="x", pady=(0, 3))
         action(footer, "迷你模式", app.toggle_layout_mode, "WorkspaceHistory.TButton").pack(fill="x")
+        history_panel = ttk.Frame(rail, style="WorkspaceRail.TFrame")
+        history_panel.pack(fill="both", expand=True, pady=(0, 8))
+        self.history = ttk.Treeview(history_panel, show="tree", columns=("time",), selectmode="browse",
+                                    style="WorkspaceHistory.Treeview", takefocus=True)
+        self.history.column("#0", width=86, minwidth=52)
+        self.history.column("time", width=48, minwidth=42, stretch=False, anchor="e")
+        scrollbar = ttk.Scrollbar(history_panel, orient="vertical", command=self.history.yview)
+        self.history.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.history.pack(side="left", fill="both", expand=True)
+        self.history.bind("<<TreeviewSelect>>", self.select_history)
 
     def build_content(self, scroll_type):
         app = self.app
@@ -264,13 +281,13 @@ class Workspace:
         app.engine_state_label = label
 
         app._mk_progress_bars(body)
-        ttk.Label(body, text="解压过程", style="Step.TLabel").pack(anchor="w", pady=(15, 3))
+        layers_header = ttk.Frame(body)
+        layers_header.pack(fill="x", pady=(15, 3))
+        ttk.Label(layers_header, text="解压过程", style="Step.TLabel").pack(side="left")
+        self.layers_toggle = action(layers_header, "展开全部", self.toggle_all_layers)
+        self.layers_toggle.pack(side="right")
         app.steps_frame = ttk.Frame(body)
         app.steps_frame.pack(fill="x")
-        self.result_frame = ttk.Frame(body, style="WorkspaceCard.TFrame", padding=8)
-        self.result_text = self.fit_label(self.result_frame, var=self.result_path, chars=44, style="WorkspaceCard.TLabel")
-        self.result_text.pack(side="left", fill="x", expand=True)
-        action(self.result_frame, "打开结果", self.open_result, "WorkspaceCardAction.TButton").pack(side="right")
         self.logs = ttk.Frame(body)
         log_controls = ttk.Frame(self.logs)
         log_controls.pack(fill="x")
@@ -287,6 +304,7 @@ class Workspace:
         source.pack(fill="x", pady=(0, 6))
         self.source_picker = action(source, "选择压缩包", app._browse_file, "WorkspaceCardAction.TButton")
         self.source_picker.pack(side="right", padx=(8, 0))
+        self.result_button = action(source, "打开结果", self.open_result, "WorkspaceCardAction.TButton")
         self.fit_label(source, var=app.file_var, text="或拖入文件", chars=24,
                        style="WorkspaceCard.TLabel").pack(side="left", expand=True, fill="x")
 
@@ -361,13 +379,16 @@ class Workspace:
             widget.destroy()
         app.rows = []
         self.layer_controls.clear()
+        self.layer_details.clear()
+        self.layer_passwords.clear()
         self.open_layers.intersection_update(range(1, app.cnt.get() + 1))
         for index in range(1, app.cnt.get() + 1):
             slot = app._row_vars[index]
             row = ttk.Frame(app.steps_frame)
             row.pack(fill="x", pady=2)
             details = ttk.Frame(row, padding=(10, 4))
-            header = action(row, "", lambda i=index, d=details: self.toggle_layer(i, d), "WorkspaceLayer.TButton")
+            header = action(row, "", lambda i=index: self.set_layer_open(i, i not in self.open_layers),
+                            "WorkspaceLayer.TButton")
             self.layer_label(header, index)
             header.pack(fill="x")
             self.layer_controls.append(header)
@@ -378,27 +399,54 @@ class Workspace:
             ttk.Combobox(details, textvariable=slot["ext"], values=("zip", "rar", "7z"),
                          state="readonly", width=4, style="Workspace.TCombobox").pack(side="left")
             ttk.Label(details, text="密码（选填）").pack(side="left", padx=(8, 3))
-            app._password_combobox(details, slot["pw"], width=10,
-                                    style="Workspace.TCombobox").pack(side="left", fill="x", expand=True)
+            field = app._password_combobox(details, slot["pw"], width=10, style="Workspace.TCombobox")
+            field.pack(side="left", fill="x", expand=True)
+            self.layer_details.append(details)
+            self.layer_passwords.append(field)
             if index in self.open_layers:
                 details.pack(fill="x")
             app.rows.append({"idx": index, **slot})
         self.update_layer_states()
+        self.update_layers_toggle()
         self.scroll.bind_wheel(app.steps_frame)
 
-    def toggle_layer(self, index, details):
-        if index in self.open_layers:
-            self.open_layers.remove(index)
-            details.pack_forget()
-        else:
+    def update_layers_toggle(self):
+        self.layers_toggle.configure(text="收起全部" if len(self.open_layers) == len(self.layer_details) else "展开全部")
+
+    def set_layer_open(self, index, opened):
+        details = self.layer_details[index - 1]
+        if opened:
             self.open_layers.add(index)
             details.pack(fill="x")
+        else:
+            self.open_layers.discard(index)
+            details.pack_forget()
         self.layer_label(self.layer_controls[index - 1], index)
+        self.update_layers_toggle()
+
+    def toggle_all_layers(self):
+        opened = len(self.open_layers) < len(self.layer_details)
+        for index in range(1, len(self.layer_details) + 1):
+            self.set_layer_open(index, opened)
+
+    def focus_layer_password(self, index):
+        if not 1 <= index <= len(self.layer_passwords):
+            return
+        self.set_layer_open(index, True)
+        field = self.layer_passwords[index - 1]
+        field.update_idletasks()
+        canvas = self.scroll.canvas
+        bounds = canvas.bbox(self.scroll._win)
+        if bounds and bounds[3] > canvas.winfo_height():
+            top = field.winfo_rooty() - self.scroll.inner.winfo_rooty()
+            canvas.yview_moveto(max(0, top - 40) / bounds[3])
+        field.focus_set()
+        field.selection_range(0, "end")
 
     def layer_label(self, header, index):
         app = self.app
         current = getattr(app, '_cur_step', 0)
-        result = app._workspace_results.get(app.file_var.get())
+        result = app.task_history.result(app.file_var.get())
         if app.busy:
             state = "已完成" if index < current else "解压中" if index == current else "等待"
         elif result and index <= result["ok"]:
@@ -441,39 +489,51 @@ class Workspace:
         app = self.app
         source = app.file_var.get()
         self.source_title.set(Path(source).name if source else "选择或拖入压缩包")
-        if source:
-            app._workspace_history.pop(source, None)
-            app._workspace_history[source] = None
-        for widget in self.history_controls:
-            widget.destroy()
-        self.history_controls.clear()
-        for path in list(app._workspace_history)[-5:][::-1]:
-            title = Path(path).name
-            if len(title) > 20:
-                title = title[:17] + "…"
-            style = "WorkspaceSelected.TButton" if path == source else "WorkspaceHistory.TButton"
-            button = action(self.history, title, lambda item=path: app._load_file(item), style)
-            button.configure(width=18)
-            button.pack(fill="x", pady=1)
-            self.history_controls.append(button)
+        self.update_history()
         self.update_layer_states()
         self.update_result()
         self.update_actions()
 
+    def update_history(self):
+        records = self.app.task_history.ordered()
+        if records != self._history_paths:
+            old_position = self.history.yview()[0]
+            self.history.delete(*self.history.get_children())
+            today = datetime.now().date()
+            for index, (path, timestamp) in enumerate(records):
+                stamp = datetime.fromtimestamp(timestamp / 1_000_000_000)
+                time_text = stamp.strftime("%H:%M" if stamp.date() == today else "%m-%d")
+                self.history.insert("", "end", iid=str(index), text=Path(path).name, values=(time_text,))
+            self._history_paths = records
+            self.history.yview_moveto(old_position)
+        source = self.app.file_var.get()
+        row = next((str(i) for i, (path, _) in enumerate(records) if path == source), None)
+        if row is not None and self.history.selection() != (row,):
+            self.history.selection_set(row)
+        elif row is None and self.history.selection():
+            self.history.selection_remove(*self.history.selection())
+
+    def select_history(self, _event):
+        selected = self.history.selection()
+        if not selected:
+            return
+        path, _ = self._history_paths[int(selected[0])]
+        if self.app.busy:
+            self.update_history()
+        elif path != self.app.file_var.get():
+            self.app._load_file(path, from_history=True)
+
     def update_result(self):
-        result = self.app._workspace_results.get(self.app.file_var.get())
+        result = self.app.task_history.result(self.app.file_var.get())
         path = result.get("open_dir") if result else None
         if path and os.path.isdir(path):
-            if self.result_path.get() != path:
-                self.result_path.set(path)
-            if not self.result_frame.winfo_manager():
-                self.result_frame.pack(fill="x", pady=(9, 0), before=self.logs
-                                       if self.logs.winfo_manager() else None)
+            if not self.result_button.winfo_manager():
+                self.result_button.pack(side="right", padx=(8, 0), after=self.source_picker)
         else:
-            self.result_frame.pack_forget()
+            self.result_button.pack_forget()
 
     def open_result(self):
-        result = self.app._workspace_results.get(self.app.file_var.get())
+        result = self.app.task_history.result(self.app.file_var.get())
         if result and result.get("open_dir") and os.path.isdir(result["open_dir"]):
             self.open_folder(result["open_dir"])
 
@@ -485,19 +545,20 @@ class Workspace:
         else:
             app.cancel_btn.pack_forget()
             app.go_btn.pack(side="right")
-            app.go_btn.configure(state="normal" if app.file_var.get() else "disabled")
+            app.go_btn.configure(state="normal" if os.path.isfile(app.file_var.get()) else "disabled")
         for count, button in self.layer_buttons.items():
             style = "WorkspaceSelected.TButton" if count == app.cnt.get() else "WorkspaceCardAction.TButton"
             saved = " ✓" if app.passwords.has_saved_preset(count) else ""
             button.configure(text=f"{count} 层{saved}", state="disabled" if app.busy else "normal",
                              style=style)
-        for control in (self.choose, self.source_picker, self.save_preset, *self.history_controls):
+        for control in (self.choose, self.source_picker, self.save_preset):
             control.configure(state="disabled" if app.busy else "normal")
 
     def progress_changed(self, *_):
-        self.update_actions()
-        self.update_layer_states()
-        self.update_result()
+        step = (self.app.busy, getattr(self.app, "_cur_step", 0))
+        if step != self._last_progress_step:
+            self._last_progress_step = step
+            self.update_layer_states()
 
     def remove_traces(self, event):
         if event.widget is self.top:
