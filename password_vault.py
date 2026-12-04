@@ -15,9 +15,29 @@ if os.name == "nt":
 else:
     import fcntl
 
+MAX_ENTRIES = 50
+
 
 class DataBlob(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+
+if os.name == "nt":
+    _PBlob = ctypes.POINTER(DataBlob)
+    _CRYPT_PROTECT = ctypes.windll.crypt32.CryptProtectData
+    _CRYPT_PROTECT.argtypes = (
+        _PBlob, wintypes.LPCWSTR, _PBlob, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, _PBlob
+    )
+    _CRYPT_PROTECT.restype = wintypes.BOOL
+    _CRYPT_UNPROTECT = ctypes.windll.crypt32.CryptUnprotectData
+    _CRYPT_UNPROTECT.argtypes = (
+        _PBlob, ctypes.POINTER(wintypes.LPWSTR), _PBlob, ctypes.c_void_p, ctypes.c_void_p,
+        wintypes.DWORD, _PBlob
+    )
+    _CRYPT_UNPROTECT.restype = wintypes.BOOL
+    _LOCAL_FREE = ctypes.windll.kernel32.LocalFree
+    _LOCAL_FREE.argtypes = (wintypes.HLOCAL,)
+    _LOCAL_FREE.restype = wintypes.HLOCAL
 
 
 def _dpapi(data, protect):
@@ -26,13 +46,13 @@ def _dpapi(data, protect):
     buffer = ctypes.create_string_buffer(data)
     source = DataBlob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
     result = DataBlob()
-    operation = ctypes.windll.crypt32.CryptProtectData if protect else ctypes.windll.crypt32.CryptUnprotectData
+    operation = _CRYPT_PROTECT if protect else _CRYPT_UNPROTECT
     if not operation(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
         raise OSError("Windows DPAPI could not process the vault")
     try:
         return ctypes.string_at(result.data, result.size)
     finally:
-        ctypes.windll.kernel32.LocalFree(result.data)
+        _LOCAL_FREE(result.data)
 
 
 def _unprotect(value):
@@ -66,6 +86,19 @@ def _preset(state, layers):
 def _preset_formats(presets):
     return {count: [(mode, extension) for _, mode, extension in profile]
             for count, profile in presets.items()}
+
+
+def _trim_history(state):
+    entries = state["entries"]
+    excess = len(entries) - MAX_ENTRIES
+    if excess <= 0:
+        return False
+    referenced = set(state["legacy_defaults"].values())
+    referenced.update(key for profile in state["presets"].values() for key, _, _ in profile)
+    evicted = [key for key in entries if key not in referenced][:excess]
+    for key in evicted:
+        del entries[key]
+    return bool(evicted)
 
 
 class PasswordKeeper:
@@ -237,10 +270,11 @@ class PasswordKeeper:
                         migrated.clear()
                         previous_formats = _preset_formats(state["presets"])
                     changed = change(state) if change else False
+                    trimmed = _trim_history(state)
                     applied = True
                     self._state = state
                     if self._persistent_passwords:
-                        needs_write = migrated or history_changed or changed
+                        needs_write = migrated or history_changed or changed or trimmed
                     else:
                         needs_write = previous_formats != _preset_formats(state["presets"])
                     if needs_write:
@@ -256,6 +290,7 @@ class PasswordKeeper:
             except (OSError, ValueError):
                 if change and not applied:
                     change(self._state)
+                    _trim_history(self._state)
                 return False
 
     def choices(self):

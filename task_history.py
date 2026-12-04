@@ -3,7 +3,9 @@
 from contextlib import closing
 import json
 import os
+from pathlib import Path
 import sqlite3
+from threading import RLock
 import time
 
 
@@ -11,9 +13,11 @@ class TaskHistory:
     def __init__(self, path):
         self.path = path
         self._entries = {}
+        self._lock = RLock()
         self.storage_error = False
         try:
-            with closing(self._connect()) as db, db:
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            with self._lock, closing(self._connect()) as db, db:
                 db.execute("""CREATE TABLE IF NOT EXISTS tasks (
                     archive_key TEXT PRIMARY KEY, source TEXT NOT NULL,
                     recorded_at INTEGER NOT NULL, result TEXT
@@ -23,7 +27,7 @@ class TaskHistory:
                 ):
                     result = json.loads(raw) if raw else None
                     self._entries[key] = (source, timestamp, result)
-        except (sqlite3.Error, ValueError):
+        except (OSError, sqlite3.Error, ValueError):
             self.storage_error = True
 
     def _connect(self):
@@ -34,62 +38,68 @@ class TaskHistory:
         return os.path.normcase(os.path.abspath(source))
 
     def __contains__(self, source):
-        return bool(source) and self._key(source) in self._entries
+        with self._lock:
+            return bool(source) and self._key(source) in self._entries
 
     def result(self, source):
-        if source in self:
-            return self._entries[self._key(source)][2]
-        return None
+        with self._lock:
+            if source in self:
+                return self._entries[self._key(source)][2]
+            return None
 
     def ordered(self):
-        return [(source, timestamp) for source, timestamp, _ in sorted(
-            self._entries.values(), key=lambda row: (-row[1], row[0])
-        )]
+        with self._lock:
+            return [(source, timestamp) for source, timestamp, _ in sorted(
+                self._entries.values(), key=lambda row: (-row[1], row[0])
+            )]
 
     def remember(self, source):
         """Record a newly selected archive. Revisiting a task is read-only."""
-        key = self._key(source)
-        current = self._entries.get(key)
-        if current:
-            return current[0]
+        with self._lock:
+            key = self._key(source)
+            current = self._entries.get(key)
+            if current:
+                return current[0]
 
-        timestamp = time.time_ns()
-        try:
-            with closing(self._connect()) as db, db:
-                db.execute("INSERT OR IGNORE INTO tasks VALUES (?, ?, ?, NULL)", (key, source, timestamp))
-                saved_source, saved_at, raw = db.execute(
-                    "SELECT source, recorded_at, result FROM tasks WHERE archive_key=?", (key,)
-                ).fetchone()
-            source, timestamp, result = saved_source, saved_at, json.loads(raw) if raw else None
-        except (sqlite3.Error, ValueError):
-            self.storage_error = True
-            result = None
-        self._entries[key] = (source, timestamp, result)
-        return source
+            timestamp = time.time_ns()
+            try:
+                with closing(self._connect()) as db, db:
+                    db.execute("INSERT OR IGNORE INTO tasks VALUES (?, ?, ?, NULL)", (key, source, timestamp))
+                    saved_source, saved_at, raw = db.execute(
+                        "SELECT source, recorded_at, result FROM tasks WHERE archive_key=?", (key,)
+                    ).fetchone()
+                source, timestamp, result = saved_source, saved_at, json.loads(raw) if raw else None
+            except (sqlite3.Error, ValueError):
+                self.storage_error = True
+                result = None
+            self._entries[key] = (source, timestamp, result)
+            return source
 
     def begin(self, source):
-        key = self._key(source)
-        timestamp = time.time_ns()
-        self._entries[key] = (source, timestamp, None)
-        self._write("""INSERT INTO tasks VALUES (?, ?, ?, NULL)
-            ON CONFLICT(archive_key) DO UPDATE SET source=excluded.source,
-                recorded_at=excluded.recorded_at, result=NULL
-            WHERE excluded.recorded_at >= tasks.recorded_at""", (key, source, timestamp))
+        with self._lock:
+            key = self._key(source)
+            timestamp = time.time_ns()
+            self._entries[key] = (source, timestamp, None)
+            self._write("""INSERT INTO tasks VALUES (?, ?, ?, NULL)
+                ON CONFLICT(archive_key) DO UPDATE SET source=excluded.source,
+                    recorded_at=excluded.recorded_at, result=NULL
+                WHERE excluded.recorded_at >= tasks.recorded_at""", (key, source, timestamp))
 
     def finish(self, source, result):
-        key = self._key(source)
-        current = self._entries.get(key)
-        if not current:
-            return
-        source, timestamp, _ = current
-        snapshot = {
-            "ok": result["ok"], "total": result["total"],
-            "open_dir": result.get("open_dir"), "cancelled": bool(result.get("cancelled")),
-            "error": bool(result.get("error")), "password_layer": result.get("password_layer"),
-        }
-        self._entries[key] = (source, timestamp, snapshot)
-        self._write("UPDATE tasks SET result=? WHERE archive_key=? AND recorded_at=?",
-                    (json.dumps(snapshot, ensure_ascii=False), key, timestamp))
+        with self._lock:
+            key = self._key(source)
+            current = self._entries.get(key)
+            if not current:
+                return
+            source, timestamp, _ = current
+            snapshot = {
+                "ok": result["ok"], "total": result["total"],
+                "open_dir": result.get("open_dir"), "cancelled": bool(result.get("cancelled")),
+                "error": bool(result.get("error")), "password_layer": result.get("password_layer"),
+            }
+            self._entries[key] = (source, timestamp, snapshot)
+            self._write("UPDATE tasks SET result=? WHERE archive_key=? AND recorded_at=?",
+                        (json.dumps(snapshot, ensure_ascii=False), key, timestamp))
 
     def _write(self, sql, args):
         try:

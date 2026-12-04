@@ -1,15 +1,35 @@
 """Main workspace widgets for MultiExtract."""
 import os
+from collections import OrderedDict
 from datetime import datetime
-from window_chrome import install_window_chrome
+from hashlib import sha1
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 
+from window_chrome import install_window_chrome
 
-def apply_style(app):
-    palette = app.appearance.palette()
+try:
+    from PIL import Image, ImageDraw, ImageTk
+except ImportError:
+    Image = ImageDraw = ImageTk = None
+
+
+_BUTTONS = (
+    "WorkspacePrimary", "WorkspaceAction", "WorkspaceCardAction",
+    "WorkspaceCardPrimary", "WorkspaceCaption", "WorkspaceSelected",
+    "WorkspaceHistory", "WorkspaceLayer", "WorkspaceLayerOpen",
+)
+_PALETTE_KEYS = (
+    "base", "panel", "entry_bg", "entry_fg", "fg", "muted", "accent",
+    "accent_fg", "border", "select_bg", "select_fg",
+)
+
+
+def apply_style(app, palette=None):
     appearance = app.appearance
+    if palette is None:
+        palette = appearance.palette()
     style = ttk.Style(app.root)
     background = palette["base"]
     panel = palette["panel"]
@@ -22,165 +42,202 @@ def apply_style(app):
     style.map("WorkspaceHistory.Treeview",
               background=[("selected", palette["select_bg"])],
               foreground=[("selected", palette["select_fg"])])
-    style.configure("WorkspaceSource.TLabel", background=panel, foreground=ink, font=("Microsoft YaHei UI", 11, "bold"))
+    style.configure("WorkspaceSource.TLabel", background=panel, foreground=ink,
+                    font=appearance.ui_font(1, True))
     style.configure("WorkspaceRail.TLabel", background=panel, foreground=muted)
     style.configure("WorkspaceTitle.TLabel", background=background, foreground=ink,
-                    font=("Microsoft YaHei UI", 19, "bold"))
+                    font=appearance.ui_font(9, True))
     style.configure("WorkspaceBrand.TLabel", background=panel, foreground=accent,
                     font=appearance.ui_font(3, True))
-    style.configure("WorkspaceCard.TFrame", background=panel, borderwidth=1, relief="solid")
+    style.configure("WorkspaceCard.TFrame", background=panel, borderwidth=1,
+                    bordercolor=palette["border"], relief="solid")
     style.configure("WorkspaceCard.TLabel", background=panel, foreground=muted)
-    style.configure("WorkspaceAction.TButton", padding=(11, 7), borderwidth=0,
-                    relief="flat", background=panel, lightcolor=panel, darkcolor=panel)
-    style.configure("WorkspaceHistory.TButton", padding=(10, 7), anchor="w",
-                    borderwidth=0, background=panel, lightcolor=panel, darkcolor=panel)
-    style.configure("WorkspaceSelected.TButton", padding=(10, 7), anchor="w",
-                    borderwidth=0, background=palette["select_bg"],
-                    foreground=palette["select_fg"])
-    style.configure("WorkspacePrimary.TButton", padding=(14, 8),
-                    font=("Microsoft YaHei UI", 10, "bold"), borderwidth=0,
-                    background=accent, lightcolor=accent, darkcolor=accent,
-                    foreground=palette["accent_fg"])
-    style.map("WorkspacePrimary.TButton",
-              foreground=[("disabled", muted), ("!disabled", palette["accent_fg"])])
-    install_button_background(app, style)
-    install_field_styles(app, style)
-    for variant in ("WorkspaceLayer.TButton", "WorkspaceLayerOpen.TButton"):
-        style.configure(variant, anchor="w")
-    popup = app.root.option_add
-    popup("*TCombobox*Listbox.background", "#ffffff")
-    popup("*TCombobox*Listbox.foreground", "#202833")
-    popup("*TCombobox*Listbox.selectBackground", "#eaf1fe")
-    popup("*TCombobox*Listbox.selectForeground", "#1d4790")
-    popup("*TCombobox*Listbox.highlightThickness", 0)
+
+    image_element = None
+    if Image is not None:
+        if not hasattr(app, "_workspace_images"):
+            app._workspace_images = OrderedDict()
+        colors = "|".join(palette[key] for key in _PALETTE_KEYS)
+        pal_key = sha1(colors.encode("ascii"), usedforsecurity=False).hexdigest()[:8]
+        theme = style.theme_use()
+        cache_key = (theme, pal_key)
+        images = app._workspace_images.setdefault(cache_key, {})
+        app._workspace_images.move_to_end(cache_key)
+        existing_elements = set(style.element_names())
+
+        def image_element(name, kind, size, matte, paint, states=(), **options):
+            element = f"{name}.{pal_key}.{kind}"
+            graphics = []
+            for index, painter in enumerate((paint, *(painter for _, painter in states))):
+                # Tcl elements survive cache eviction. Restore their original image names
+                # when a palette returns, then reattach the controls to those elements.
+                image_name = f"mx_{theme}_{element}_{index}"
+                if image_name not in images:
+                    canvas = Image.new("RGB", (size * 4, size * 4), matte)
+                    painter(ImageDraw.Draw(canvas))
+                    box = getattr(Image, "Resampling", Image).BOX
+                    images[image_name] = ImageTk.PhotoImage(
+                        canvas.resize((size, size), box), master=app.root, name=image_name)
+                graphics.append(images[image_name])
+            if element not in existing_elements:
+                style.element_create(element, "image", graphics[0], *(
+                    (state, graphic) for (state, _), graphic in zip(states, graphics[1:])
+                ), **options)
+                existing_elements.add(element)
+            return element
+
+    install_button_background(app, style, palette, image_element)
+    install_field_styles(app, style, palette, image_element)
+    if image_element is not None and len(app._workspace_images) > 8:
+        app._workspace_images.popitem(last=False)
+    _apply_combobox_popup(app.root, palette, appearance.ui_font())
 
 
-def install_button_background(app, style):
-    from PIL import Image, ImageDraw, ImageTk
+def _rounded_rectangle(fill, border, radius=40):
+    return lambda draw: draw.rounded_rectangle(
+        (0, 0, 119, 119), radius=radius, fill=fill, outline=border, width=4)
 
-    theme = style.theme_use()
-    if not hasattr(app, "_sidebar_images"):
-        app._sidebar_images = {}
-    variants = {
-        "WorkspacePrimary": ("#245ac1", "#1e4da7", "#6487c7", "#ffffff"),
-        "WorkspaceAction": ("#ffffff", "#edf3ff", "#f4f5f7", "#202833"),
-        "WorkspaceCardAction": ("#ffffff", "#edf3ff", "#f4f5f7", "#202833"),
-        "WorkspaceCardPrimary": ("#245ac1", "#1e4da7", "#6487c7", "#ffffff"),
-        "WorkspaceCaption": ("#ffffff", "#edf3ff", "#f4f5f7", "#202833"),
-        "WorkspaceSelected": ("#ffffff", "#edf3ff", "#f4f5f7", "#202833"),
-        "WorkspaceHistory": ("#f3f4f6", "#ffffff", "#f3f4f6", "#202833"),
-        "WorkspaceLayer": ("#ffffff", "#f1f5fc", "#f4f5f7", "#202833"),
-        "WorkspaceLayerOpen": ("#eaf1fe", "#e2edff", "#f4f5f7", "#1d4790"),
-    }
-    for name, (normal, hover, disabled, ink) in variants.items():
+
+def install_button_background(app, style, palette, image_element):
+    accent, accent_ink = palette["accent"], palette["accent_fg"]
+    select, select_ink = palette["select_bg"], palette["select_fg"]
+    for name in _BUTTONS:
         button = name + ".TButton"
         caption = name == "WorkspaceCaption"
-        padding = (5, 3) if caption else (10, 5)
-        style.configure(button, font=("Microsoft YaHei UI", 10), padding=padding, width=2 if caption else 0)
-        style.map(button, foreground=[("!disabled", ink), ("disabled", ink)])
-        key = (theme, name)
-        if key in app._sidebar_images:
+        primary = name in ("WorkspacePrimary", "WorkspaceCardPrimary")
+        selected = name in ("WorkspaceSelected", "WorkspaceLayerOpen")
+        on_panel = name.startswith("WorkspaceCard") or name == "WorkspaceHistory"
+        matte = palette["panel" if on_panel else "base"]
+        normal = accent if primary else select if selected else matte
+        ink = accent_ink if primary else select_ink if selected else palette["fg"]
+        hover, hover_ink = (accent, accent_ink) if selected else (select, select_ink)
+        border = normal if primary or selected or name == "WorkspaceHistory" else palette["border"]
+        disabled = palette["panel"]
+        muted = palette["muted"]
+        aligned_left = name in ("WorkspaceHistory", "WorkspaceLayer", "WorkspaceLayerOpen", "WorkspaceSelected")
+        style.configure(button, background=normal, foreground=ink, bordercolor=border,
+                        lightcolor=normal, darkcolor=normal, focuscolor=accent,
+                        font=app.appearance.ui_font(bold=True if primary else None),
+                        padding=(5, 3) if caption else (10, 5), width=2 if caption else 0,
+                        anchor="w" if aligned_left else "center")
+        style.map(button,
+                  background=[("disabled", disabled), ("pressed", hover), ("active", hover)],
+                  foreground=[("disabled", muted), ("pressed", hover_ink), ("active", hover_ink)])
+        if image_element is None:
             continue
-        graphics = []
-        for color, focused in ((normal, False), (hover, False), (disabled, False), (normal, True)):
-            matte = "#f3f4f6" if name.startswith("WorkspaceCard") or name == "WorkspaceHistory" else "#ffffff"
-            image = Image.new("RGB", (120, 120), matte)
-            outline = "#6e96dd" if focused else (
-                "#dce2eb" if name in ("WorkspaceAction", "WorkspaceCardAction", "WorkspaceCaption", "WorkspaceSelected", "WorkspaceLayer") else color
-            )
-            ImageDraw.Draw(image).rounded_rectangle((0, 0, 119, 119), radius=40,
-                                                     fill=color, outline=outline, width=4)
-            image = image.resize((30, 30), Image.Resampling.BOX)
-            graphics.append(ImageTk.PhotoImage(image, master=app.root))
-        element = name + ".rounded"
-        style.element_create(element, "image", graphics[0], ("disabled", graphics[2]),
-                             ("focus", graphics[3]), ("active", graphics[1]),
-                             border=10, sticky="nsew")
+        element = image_element(
+            name, "rounded", 30, matte, _rounded_rectangle(normal, border),
+            states=(
+                ("disabled", _rounded_rectangle(disabled, border)),
+                ("active", _rounded_rectangle(hover, accent)),
+                ("focus", _rounded_rectangle(normal, accent)),
+            ),
+            border=10, sticky="nsew",
+        )
         style.layout(button, [(element, {"sticky": "nsew", "children": [
             ("Button.padding", {"sticky": "nsew", "children": [
                 ("Button.label", {"sticky": "nsew"})]})]})])
-        app._sidebar_images[key] = graphics
 
 
-def install_field_styles(app, style):
-    from PIL import Image, ImageDraw, ImageTk
+def install_field_styles(app, style, palette, image_element):
+    fill, ink = palette["entry_bg"], palette["entry_fg"]
+    border, accent = palette["border"], palette["accent"]
+    font = app.appearance.ui_font()
+    for prefix, matte in (("Workspace", palette["base"]), ("WorkspaceCard", palette["panel"])):
+        for control in ("TEntry", "TCombobox"):
+            field = prefix + "." + control
+            style.configure(field, font=font, padding=(9, 5), foreground=ink,
+                            background=fill, fieldbackground=fill, insertcolor=ink, arrowcolor=ink,
+                            bordercolor=border, selectbackground=palette["select_bg"],
+                            selectforeground=palette["select_fg"])
+            style.map(field, fieldbackground=[("disabled", matte), ("readonly", fill)],
+                      foreground=[("disabled", palette["muted"]), ("readonly", ink)],
+                      bordercolor=[("focus", accent)])
+        if image_element is None:
+            continue
+        border_name = image_element(
+            prefix + "Field", "border", 30, matte, _rounded_rectangle(fill, border),
+            states=(("disabled", _rounded_rectangle(matte, border)), ("focus", _rounded_rectangle(fill, accent))),
+            border=10, sticky="nsew",
+        )
 
-    cache = getattr(app, "_workspace_field_images", {})
-    app._workspace_field_images = cache
-    theme = style.theme_use()
-    font = ("Microsoft YaHei UI", 10)
-    for control in ("Workspace.TCombobox", "Workspace.TEntry", "Workspace.TRadiobutton",
-                    "WorkspaceCard.TCombobox", "WorkspaceCard.TEntry", "Workspace.TCheckbutton"):
-        style.configure(control, font=font, foreground="#202833",
-                        background="#ffffff", fieldbackground="#ffffff",
-                        selectbackground="#eaf1fe", selectforeground="#1d4790")
-    if theme in cache:
-        return
+        def arrow(draw, disabled=False):
+            if disabled:
+                draw.rectangle((0, 0, 55, 55), fill=matte)
+            draw.line(((13, 22), (27, 36), (42, 22)),
+                      fill=palette["muted"] if disabled else ink, width=6, joint="curve")
 
-    def image(size, painter, matte="#ffffff"):
-        canvas = Image.new("RGB", (size * 4, size * 4), matte)
-        painter(ImageDraw.Draw(canvas))
-        return ImageTk.PhotoImage(canvas.resize((size, size), Image.Resampling.BOX),
-                                  master=app.root)
-
-    fields = []
-    for prefix, matte in (("Workspace", "#ffffff"), ("WorkspaceCard", "#f3f4f6")):
-        skins = []
-        for fill, border in (("#ffffff", "#dce2eb"), ("#ffffff", "#6e96dd"),
-                             ("#f4f5f7", "#dce2eb")):
-            skins.append(image(30, lambda d: d.rounded_rectangle(
-                (0, 0, 119, 119), radius=40, fill=fill, outline=border, width=4), matte))
-        border_name = prefix + "Field.border"
-        arrow_name = prefix + "Field.downarrow"
-        arrow = image(14, lambda d: d.line(((13, 22), (27, 36), (42, 22)),
-                                          fill="#35445b", width=6, joint="curve"))
-        style.element_create(border_name, "image", skins[0],
-                             ("disabled", skins[2]), ("focus", skins[1]),
-                             border=10, sticky="nsew")
-        style.element_create(arrow_name, "image", arrow, sticky="")
-        fields.extend((*skins, arrow))
-        for control, element in (("TEntry", "Entry"), ("TCombobox", "Combobox")):
-            children = []
-            if control == "TCombobox":
-                children.append((arrow_name, {"side": "right", "sticky": ""}))
-            children.append((element + ".textarea", {"sticky": "nsew"}))
-            style.configure(prefix + "." + control, padding=(9, 5))
-            style.layout(prefix + "." + control, [
+        arrow_name = image_element(
+            prefix + "Field", "downarrow", 14, fill, arrow,
+            states=(("disabled", lambda draw: arrow(draw, disabled=True)),),
+            sticky="",
+        )
+        for control in ("Entry", "Combobox"):
+            children = [(control + ".textarea", {"sticky": "nsew"})]
+            if control == "Combobox":
+                children.insert(0, (arrow_name, {"side": "right", "sticky": ""}))
+            style.layout(prefix + ".T" + control, [
                 (border_name, {"sticky": "nsew", "children": [
-                    (element + ".padding", {"sticky": "nsew", "children": children})
+                    (control + ".padding", {"sticky": "nsew", "children": children})
                 ]})
             ])
 
-    indicators = []
-    for control, shape in (("TRadiobutton", "Radio"), ("TCheckbutton", "Check")):
-        def indicator(draw, selected=False, focused=False, circle=shape == "Radio"):
-            outline = "#3666bb" if selected or focused else "#a5b0c1"
-            if circle:
-                draw.ellipse((5, 5, 58, 58), fill="#ffffff", outline=outline, width=5)
+    for canonical, matte in (("Radiobutton", palette["base"]), ("Checkbutton", palette["panel"])):
+        control = "Workspace.T" + canonical
+        style.configure(control, font=font, background=matte, foreground=palette["fg"],
+                        padding=(0, 3), indicatorbackground=fill, indicatorforeground=accent,
+                        bordercolor=border, focuscolor=accent)
+        style.map(control, background=[("active", matte)],
+                  foreground=[("disabled", palette["muted"])],
+                  indicatorbackground=[("selected", accent)],
+                  indicatorforeground=[("selected", palette["accent_fg"])])
+        if image_element is None:
+            continue
+
+        def indicator(draw, selected=False, focused=False):
+            outline = accent if selected or focused else border
+            if canonical == "Radiobutton":
+                draw.ellipse((5, 5, 58, 58), fill=fill, outline=outline, width=5)
                 if selected:
-                    draw.ellipse((17, 17, 46, 46), fill="#245ac1")
+                    draw.ellipse((17, 17, 46, 46), fill=accent)
             else:
-                draw.rounded_rectangle((5, 5, 58, 58), radius=12,
-                                       fill="#245ac1" if selected else "#ffffff",
+                draw.rounded_rectangle((5, 5, 58, 58), radius=12, fill=accent if selected else fill,
                                        outline=outline, width=5)
                 if selected:
-                    draw.line(((16, 31), (27, 42), (48, 20)), fill="#ffffff",
-                              width=6, joint="curve")
-        matte = "#f3f4f6" if shape == "Check" else "#ffffff"
-        normal = image(16, indicator, matte)
-        selected = image(16, lambda d: indicator(d, selected=True), matte)
-        focused = image(16, lambda d: indicator(d, focused=True), matte)
-        indicators.extend((normal, selected, focused))
-        name = "Workspace" + shape + ".indicator"
-        style.element_create(name, "image", normal, ("selected", selected), ("focus", focused))
-        canonical = "Radiobutton" if shape == "Radio" else "Checkbutton"
-        style.configure("Workspace." + control, padding=(0, 3))
-        style.layout("Workspace." + control, [(canonical + ".padding", {
+                    draw.line(((16, 31), (27, 42), (48, 20)),
+                              fill=palette["accent_fg"], width=6, joint="curve")
+
+        element = image_element(
+            "Workspace" + canonical, "indicator", 16, matte, indicator,
+            states=(("selected", lambda draw: indicator(draw, selected=True)),
+                    ("focus", lambda draw: indicator(draw, focused=True))),
+        )
+        style.layout(control, [(canonical + ".padding", {
             "sticky": "nsew", "children": [
-                (name, {"side": "left", "sticky": ""}),
+                (element, {"side": "left", "sticky": ""}),
                 (canonical + ".label", {"side": "left", "sticky": ""})
             ]})])
-    cache[theme] = [*fields, *indicators]
+
+
+def _apply_combobox_popup(root, palette, font):
+    options = {
+        "background": palette["entry_bg"], "foreground": palette["entry_fg"],
+        "selectBackground": palette["select_bg"], "selectForeground": palette["select_fg"],
+        "highlightThickness": 0, "font": font,
+    }
+    for option, value in options.items():
+        root.option_add("*TCombobox*Listbox." + option, value)
+
+    # The option database only applies when the listbox is created.
+    pending = root.winfo_children()
+    while pending:
+        widget = pending.pop()
+        pending.extend(widget.winfo_children())
+        if isinstance(widget, ttk.Combobox):
+            listbox = f"{widget}.popdown.f.l"
+            if root.tk.getboolean(root.tk.call("winfo", "exists", listbox)):
+                config = [item for option, value in options.items() for item in ("-" + option.lower(), value)]
+                root.tk.call(listbox, "configure", *config)
 
 
 def action(parent, label, command, style="WorkspaceAction.TButton"):

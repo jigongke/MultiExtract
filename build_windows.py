@@ -69,9 +69,9 @@ def main():
             '--workpath', str(work / 'build'), '--specpath', str(work),
             '--exclude-module', 'numpy', '--icon', str(ROOT / 'assets' / 'app.ico'),
             '--version-file', str(version_file),
-            '--add-data', f'{ROOT / "assets"}:assets',
-            '--add-data', f'{ROOT / "sse"}:sse',
-            str(ROOT / f'多层解压工具v{VERSION}.py'),
+            '--add-data', f'{ROOT / "assets"}{os.pathsep}assets',
+            '--add-data', f'{ROOT / "sse"}{os.pathsep}sse',
+            str(ROOT / 'multiextract.py'),
         ], cwd=ROOT, env=env, check=True)
 
 
