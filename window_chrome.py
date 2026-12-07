@@ -9,6 +9,7 @@ WS_EX_TOOLWINDOW = 0x80
 WS_EX_APPWINDOW = 0x40000
 WM_NCLBUTTONDOWN = 0x00A1
 HTCAPTION = 2
+SW_SHOW = 5
 
 
 class MonitorInfo(ctypes.Structure):
@@ -18,6 +19,40 @@ class MonitorInfo(ctypes.Structure):
         ("work", wintypes.RECT),
         ("flags", wintypes.DWORD),
     ]
+
+
+def apply_dwm_chrome(win, *, dark=False, border_color=None, rounded=True):
+    """Apply supported DWM attributes to Tk's outer window."""
+    try:
+        get_ancestor = ctypes.windll.user32.GetAncestor
+        get_ancestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        get_ancestor.restype = wintypes.HWND
+        hwnd = get_ancestor(win.winfo_id(), 2)
+        if not hwnd:
+            return
+        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        set_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+        set_attribute.restype = ctypes.c_long
+    except Exception:
+        return
+
+    def apply(attribute, value):
+        try:
+            return set_attribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)) == 0
+        except Exception:
+            return False
+
+    if not apply(20, wintypes.BOOL(dark)):
+        apply(19, wintypes.BOOL(dark))
+    if rounded:
+        apply(33, wintypes.DWORD(2))
+    if isinstance(border_color, str) and border_color.startswith("#") and len(border_color) == 7:
+        try:
+            rgb = bytes.fromhex(border_color[1:])
+        except ValueError:
+            return
+        if len(rgb) == 3:
+            apply(34, wintypes.DWORD(int.from_bytes(rgb, "little")))
 
 
 def install_window_chrome(app, shell, header, title, button):
@@ -55,7 +90,8 @@ def install_window_chrome(app, shell, header, title, button):
             # Windows registers the application window when it is first shown.
             win.ShowWindow(hwnd, 0)
             win.SetWindowLongW(hwnd, GWL_EXSTYLE, preferred)
-            win.ShowWindow(hwnd, 4)
+            win.ShowWindow(hwnd, SW_SHOW)
+        app._apply_window_chrome(root, app.appearance.palette())
         app.set_window_icon(root)
 
     def move_resize(rect):
@@ -163,7 +199,7 @@ def install_window_chrome(app, shell, header, title, button):
         if hwnd:
             win.ShowWindow(hwnd, 6)
 
-    button(header, "×", app._on_close, "WorkspaceCaption.TButton").pack(side="right", padx=(4, 0))
+    button(header, "×", app._on_close, "WorkspaceCaptionClose.TButton").pack(side="right", padx=(4, 0))
     maximize_button = button(header, "□", maximize, "WorkspaceCaption.TButton")
     maximize_button.pack(side="right", padx=(4, 0))
     button(header, "−", minimize, "WorkspaceCaption.TButton").pack(side="right")
@@ -194,8 +230,16 @@ def install_window_chrome(app, shell, header, title, button):
         for grip in grips:
             grip.lift()
 
+    def initialize():
+        nonlocal setup_job
+        setup_job = None
+        register_taskbar()
+        lift_grips()
+
     def remove_grips(event):
         if event.widget is shell:
+            if setup_job is not None:
+                shell.after_cancel(setup_job)
             if pending is not None:
                 shell.after_cancel(pending)
             for grip in grips:
@@ -209,5 +253,4 @@ def install_window_chrome(app, shell, header, title, button):
         widget.bind("<ButtonRelease-1>", end_caption)
         widget.bind("<Double-Button-1>", maximize)
     root.overrideredirect(True)
-    shell.after_idle(register_taskbar)
-    shell.after_idle(lift_grips)
+    setup_job = shell.after_idle(initialize)

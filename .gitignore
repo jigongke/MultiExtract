@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+build/
+*.spec
+.venv/
+venv/
+startup.log
+crash.log
+.pytest_cache/
