@@ -34,6 +34,7 @@ WAIT_OBJECT_0 = 0
 GWL_STYLE = -16
 ES_PASSWORD = 0x20
 WM_SETTEXT = 0x000C
+WM_GETTEXT = 0x000D
 SMTO_ABORTIFHUNG = 0x0002
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
@@ -95,6 +96,19 @@ class PeaDesktop:
         self.rect(hwnd, c.byref(bounds))
         return bounds
 
+    def _dialog_error(self, hwnd):
+        for control in self._windows(self.enum_controls, hwnd):
+            if self._class(control) != "Static":
+                continue
+            label = c.create_unicode_buffer(512)
+            result = c.c_size_t()
+            if self.send(control, WM_GETTEXT, len(label), c.addressof(label), SMTO_ABORTIFHUNG, 100,
+                         c.byref(result)):
+                text = label.value.casefold()
+                if any(message in text for message in ("wrong password", "invalid password length", "密码错误")):
+                    return PeaInteractionError("password_wrong", "Pea 未接受当前层的密码或需要密钥文件。")
+        return PeaInteractionError("failed", "Pea 无法解压。请核对本层密码、密钥文件、分卷及文件完整性。")
+
     def _prompt(self, desktop, pid):
         unsupported = None
         for hwnd in self._windows(self.enum_windows, desktop):
@@ -103,7 +117,7 @@ class PeaDesktop:
             if owner.value != pid:
                 continue
             if self._class(hwnd) == "#32770":
-                raise PeaInteractionError("failed", "Pea 无法解压。请核对本层密码、密钥文件、分卷及文件完整性。")
+                raise self._dialog_error(hwnd)
             controls = self._windows(self.enum_controls, hwnd)
             for edit in controls:
                 # Pea uses a native Windows password Edit control.

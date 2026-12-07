@@ -7,6 +7,9 @@ from tkinter import ttk
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x80
 WS_EX_APPWINDOW = 0x40000
+WM_NCLBUTTONDOWN = 0x00A1
+HTCAPTION = 2
+SW_SHOW = 5
 
 
 class MonitorInfo(ctypes.Structure):
@@ -18,6 +21,40 @@ class MonitorInfo(ctypes.Structure):
     ]
 
 
+def apply_dwm_chrome(win, *, dark=False, border_color=None, rounded=True):
+    """Apply supported DWM attributes to Tk's outer window."""
+    try:
+        get_ancestor = ctypes.windll.user32.GetAncestor
+        get_ancestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        get_ancestor.restype = wintypes.HWND
+        hwnd = get_ancestor(win.winfo_id(), 2)
+        if not hwnd:
+            return
+        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        set_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+        set_attribute.restype = ctypes.c_long
+    except Exception:
+        return
+
+    def apply(attribute, value):
+        try:
+            return set_attribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)) == 0
+        except Exception:
+            return False
+
+    if not apply(20, wintypes.BOOL(dark)):
+        apply(19, wintypes.BOOL(dark))
+    if rounded:
+        apply(33, wintypes.DWORD(2))
+    if isinstance(border_color, str) and border_color.startswith("#") and len(border_color) == 7:
+        try:
+            rgb = bytes.fromhex(border_color[1:])
+        except ValueError:
+            return
+        if len(rgb) == 3:
+            apply(34, wintypes.DWORD(int.from_bytes(rgb, "little")))
+
+
 def install_window_chrome(app, shell, header, title, button):
     root = app.root
     win = ctypes.windll.user32
@@ -26,8 +63,10 @@ def install_window_chrome(app, shell, header, title, button):
     win.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
     win.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_long)
     win.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
-    win.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                                  ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    win.ReleaseCapture.argtypes = ()
+    win.ReleaseCapture.restype = wintypes.BOOL
+    win.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    win.PostMessageW.restype = wintypes.BOOL
     win.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     win.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
     win.MonitorFromWindow.restype = wintypes.HMONITOR
@@ -37,6 +76,8 @@ def install_window_chrome(app, shell, header, title, button):
     pointer = None
     pending = None
     restore_rect = None
+    caption_press = None
+    drag_threshold = max(3, round(root.winfo_fpixels("2p")))
 
     def register_taskbar():
         nonlocal hwnd
@@ -49,7 +90,8 @@ def install_window_chrome(app, shell, header, title, button):
             # Windows registers the application window when it is first shown.
             win.ShowWindow(hwnd, 0)
             win.SetWindowLongW(hwnd, GWL_EXSTYLE, preferred)
-            win.ShowWindow(hwnd, 4)
+            win.ShowWindow(hwnd, SW_SHOW)
+        app._apply_window_chrome(root, app.appearance.palette())
         app.set_window_icon(root)
 
     def move_resize(rect):
@@ -60,7 +102,8 @@ def install_window_chrome(app, shell, header, title, button):
         root.update_idletasks()
 
     def maximize(_event=None):
-        nonlocal restore_rect
+        nonlocal restore_rect, caption_press
+        caption_press = None
         if not hwnd:
             return "break"
         if restore_rect is not None:
@@ -77,7 +120,35 @@ def install_window_chrome(app, shell, header, title, button):
             maximize_button.configure(text="❐")
         return "break"
 
-    def begin(event, edge=""):
+    def prepare_move(event):
+        nonlocal caption_press
+        if hwnd and restore_rect is None:
+            caption_press = (event.x_root, event.y_root)
+        return "break"
+
+    def drag_caption(event):
+        nonlocal caption_press
+        if caption_press is None:
+            return "break"
+        x, y = event.x_root, event.y_root
+        start_x, start_y = caption_press
+        if max(abs(x - start_x), abs(y - start_y)) < drag_threshold:
+            return "break"
+        caption_press = None
+        # Let Windows move the existing window surface in its native drag loop.
+        # Tk keeps layout ownership for edge and corner sizing.
+        # Queue the message so the native move loop starts outside the Tk callback.
+        win.ReleaseCapture()
+        screen_point = (x & 0xFFFF) | ((y & 0xFFFF) << 16)
+        win.PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, screen_point)
+        return "break"
+
+    def end_caption(_event):
+        nonlocal caption_press
+        caption_press = None
+        return "break"
+
+    def begin(event, edge):
         nonlocal gesture, pointer
         if not hwnd or restore_rect is not None:
             return "break"
@@ -95,9 +166,6 @@ def install_window_chrome(app, shell, header, title, button):
         edge, origin, start, (min_width, min_height) = gesture
         rect = wintypes.RECT(origin.left, origin.top, origin.right, origin.bottom)
         dx, dy = pointer[0] - start[0], pointer[1] - start[1]
-        if not edge:
-            win.SetWindowPos(hwnd, None, rect.left + dx, rect.top + dy, 0, 0, 0x15)
-            return
         if "w" in edge:
             rect.left = min(rect.left + dx, rect.right - min_width)
         elif "e" in edge:
@@ -113,7 +181,7 @@ def install_window_chrome(app, shell, header, title, button):
         if gesture is not None:
             pointer = (event.x_root, event.y_root)
             if pending is None:
-                pending = shell.after(8, update_gesture)
+                pending = shell.after(16, update_gesture)
         return "break"
 
     def end(event):
@@ -131,7 +199,7 @@ def install_window_chrome(app, shell, header, title, button):
         if hwnd:
             win.ShowWindow(hwnd, 6)
 
-    button(header, "×", app._on_close, "WorkspaceCaption.TButton").pack(side="right", padx=(4, 0))
+    button(header, "×", app._on_close, "WorkspaceCaptionClose.TButton").pack(side="right", padx=(4, 0))
     maximize_button = button(header, "□", maximize, "WorkspaceCaption.TButton")
     maximize_button.pack(side="right", padx=(4, 0))
     button(header, "−", minimize, "WorkspaceCaption.TButton").pack(side="right")
@@ -162,18 +230,27 @@ def install_window_chrome(app, shell, header, title, button):
         for grip in grips:
             grip.lift()
 
+    def initialize():
+        nonlocal setup_job
+        setup_job = None
+        register_taskbar()
+        lift_grips()
+
     def remove_grips(event):
         if event.widget is shell:
+            if setup_job is not None:
+                shell.after_cancel(setup_job)
+            if pending is not None:
+                shell.after_cancel(pending)
             for grip in grips:
                 if grip.winfo_exists():
                     grip.destroy()
 
     shell.bind("<Destroy>", remove_grips, add="+")
     for widget in (header, title):
-        widget.bind("<ButtonPress-1>", begin)
-        widget.bind("<B1-Motion>", motion)
-        widget.bind("<ButtonRelease-1>", end)
+        widget.bind("<ButtonPress-1>", prepare_move)
+        widget.bind("<B1-Motion>", drag_caption)
+        widget.bind("<ButtonRelease-1>", end_caption)
         widget.bind("<Double-Button-1>", maximize)
     root.overrideredirect(True)
-    shell.after_idle(register_taskbar)
-    shell.after_idle(lift_grips)
+    setup_job = shell.after_idle(initialize)

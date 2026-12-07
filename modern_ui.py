@@ -1,180 +1,302 @@
 """Main workspace widgets for MultiExtract."""
 import os
-from window_chrome import install_window_chrome
+from collections import OrderedDict
+from datetime import datetime
+from hashlib import sha1
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
+
+from window_chrome import install_window_chrome
+
+try:
+    from PIL import Image, ImageDraw, ImageTk
+except ImportError:
+    Image = ImageDraw = ImageTk = None
 
 
-def apply_style(app):
-    palette = app.appearance.palette()
+_BUTTONS = (
+    "WorkspacePrimary", "WorkspaceAction", "WorkspaceCardAction",
+    "WorkspaceCardPrimary", "WorkspaceCardDanger", "WorkspaceCaption", "WorkspaceCaptionClose",
+    "WorkspaceSelected",
+    "WorkspaceHistory", "WorkspaceLayer", "WorkspaceLayerOpen",
+)
+_PALETTE_KEYS = (
+    "base", "panel", "entry_bg", "entry_fg", "fg", "muted", "accent",
+    "accent_fg", "border", "select_bg", "select_fg",
+)
+
+
+def hex_to_rgb(c, default=(128, 128, 128)):
+    try:
+        s = str(c or '').strip()
+        if s.startswith('#'):
+            s = s[1:]
+        if len(s) == 3:
+            s = ''.join(ch * 2 for ch in s)
+        if len(s) < 6:
+            return default
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except Exception:
+        return default
+
+
+def rgb_to_hex(rgb):
+    return '#%02x%02x%02x' % tuple(max(0, min(255, int(round(v)))) for v in list(rgb)[:3])
+
+
+def mix_hex(c1, c2, t):
+    a, b = hex_to_rgb(c1), hex_to_rgb(c2)
+    t = max(0.0, min(1.0, float(t)))
+    return rgb_to_hex([a[i] + (b[i] - a[i]) * t for i in range(3)])
+
+
+def shade_hex(c, amount):
+    """amount > 0 变亮，< 0 变暗"""
+    amount = max(-1.0, min(1.0, float(amount)))
+    if amount >= 0:
+        return mix_hex(c, '#ffffff', amount)
+    return mix_hex(c, '#000000', -amount)
+
+
+def luma(c):
+    r, g, b = hex_to_rgb(c)
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+def apply_style(app, palette=None, *, force=False):
     appearance = app.appearance
+    if palette is None:
+        palette = appearance.palette()
     style = ttk.Style(app.root)
+    pal_key = tuple(palette[key] for key in _PALETTE_KEYS)
+    theme = style.theme_use()
+    ui_font_spec = appearance.ui_font()
+    dpi_factor = app._dpi_factor()
+    style_key = (theme, pal_key, ui_font_spec, dpi_factor)
+    if not force and getattr(app, "_workspace_style_key", None) == style_key:
+        return
+
     background = palette["base"]
     panel = palette["panel"]
     accent = palette["accent"]
     ink = palette["fg"]
     muted = palette["muted"]
     style.configure("WorkspaceRail.TFrame", background=panel)
-    style.configure("WorkspaceSource.TLabel", background=panel, foreground=ink, font=("Microsoft YaHei UI", 11, "bold"))
+    style.configure("WorkspaceHistory.Treeview", background=panel, fieldbackground=panel,
+                    foreground=ink, borderwidth=0, rowheight=round(24 * dpi_factor))
+    style.map("WorkspaceHistory.Treeview",
+              background=[("selected", palette["select_bg"])],
+              foreground=[("selected", palette["select_fg"])])
+    style.configure("WorkspaceSource.TLabel", background=panel, foreground=ink,
+                    font=appearance.ui_font(1, True))
     style.configure("WorkspaceRail.TLabel", background=panel, foreground=muted)
     style.configure("WorkspaceTitle.TLabel", background=background, foreground=ink,
-                    font=("Microsoft YaHei UI", 19, "bold"))
+                    font=appearance.ui_font(9, True))
     style.configure("WorkspaceBrand.TLabel", background=panel, foreground=accent,
                     font=appearance.ui_font(3, True))
-    style.configure("WorkspaceCard.TFrame", background=panel, borderwidth=1, relief="solid")
+    style.configure("WorkspaceCard.TFrame", background=panel, borderwidth=1,
+                    bordercolor=palette["border"], relief="solid")
     style.configure("WorkspaceCard.TLabel", background=panel, foreground=muted)
-    style.configure("WorkspaceAction.TButton", padding=(11, 7), borderwidth=0,
-                    relief="flat", background=panel, lightcolor=panel, darkcolor=panel)
-    style.configure("WorkspaceHistory.TButton", padding=(10, 7), anchor="w",
-                    borderwidth=0, background=panel, lightcolor=panel, darkcolor=panel)
-    style.configure("WorkspaceSelected.TButton", padding=(10, 7), anchor="w",
-                    borderwidth=0, background=palette["select_bg"],
-                    foreground=palette["select_fg"])
-    style.configure("WorkspacePrimary.TButton", padding=(14, 8),
-                    font=("Microsoft YaHei UI", 10, "bold"), borderwidth=0,
-                    background=accent, lightcolor=accent, darkcolor=accent,
-                    foreground=palette["accent_fg"])
-    style.map("WorkspacePrimary.TButton",
-              foreground=[("disabled", muted), ("!disabled", palette["accent_fg"])])
-    install_button_background(app, style)
-    install_field_styles(app, style)
-    for variant in ("WorkspaceLayer.TButton", "WorkspaceLayerOpen.TButton"):
-        style.configure(variant, anchor="w")
-    popup = app.root.option_add
-    popup("*TCombobox*Listbox.background", "#ffffff")
-    popup("*TCombobox*Listbox.foreground", "#202833")
-    popup("*TCombobox*Listbox.selectBackground", "#eaf1fe")
-    popup("*TCombobox*Listbox.selectForeground", "#1d4790")
-    popup("*TCombobox*Listbox.highlightThickness", 0)
+
+    image_element = None
+    if Image is not None:
+        if not hasattr(app, "_workspace_images"):
+            app._workspace_images = OrderedDict()
+        cache_key = (theme, pal_key)
+        palette_id = sha1("|".join(pal_key).encode("ascii"), usedforsecurity=False).hexdigest()
+        images = app._workspace_images.setdefault(cache_key, {})
+        app._workspace_images.move_to_end(cache_key)
+        existing_elements = set(style.element_names())
+
+        def image_element(name, kind, size, matte, paint, states=(), **options):
+            element = f"{name}.{palette_id}.{kind}"
+            graphics = []
+            for index, painter in enumerate((paint, *(painter for _, painter in states))):
+                # Tcl elements survive cache eviction. Restore their original image names
+                # when a palette returns, then reattach the controls to those elements.
+                image_name = f"mx_{theme}_{element}_{index}"
+                if image_name not in images:
+                    canvas = Image.new("RGB", (size * 2, size * 2), matte)
+                    painter(ImageDraw.Draw(canvas))
+                    lanczos = getattr(Image, "Resampling", Image).LANCZOS
+                    images[image_name] = ImageTk.PhotoImage(
+                        canvas.resize((size, size), lanczos), master=app.root, name=image_name)
+                graphics.append(images[image_name])
+            if element not in existing_elements:
+                style.element_create(element, "image", graphics[0], *(
+                    (state, graphic) for (state, _), graphic in zip(states, graphics[1:])
+                ), **options)
+                existing_elements.add(element)
+            return element
+
+    install_button_background(app, style, palette, image_element)
+    install_field_styles(app, style, palette, image_element)
+    if image_element is not None and len(app._workspace_images) > 8:
+        app._workspace_images.popitem(last=False)
+    _apply_combobox_popup(app.root, palette, ui_font_spec)
+    app._workspace_style_key = style_key
 
 
-def install_button_background(app, style):
-    from PIL import Image, ImageDraw, ImageTk
+def _rounded_rectangle(fill, border, radius=20):
+    return lambda draw: draw.rounded_rectangle(
+        (0, 0, 59, 59), radius=radius, fill=fill, outline=border, width=2)
 
-    theme = style.theme_use()
-    if not hasattr(app, "_sidebar_images"):
-        app._sidebar_images = {}
-    variants = {
-        "WorkspacePrimary": ("#245ac1", "#1e4da7", "#6487c7", "#ffffff"),
-        "WorkspaceAction": ("#ffffff", "#edf3ff", "#f4f5f7", "#202833"),
-        "WorkspaceCardAction": ("#ffffff", "#edf3ff", "#f4f5f7", "#202833"),
-        "WorkspaceCardPrimary": ("#245ac1", "#1e4da7", "#6487c7", "#ffffff"),
-        "WorkspaceCaption": ("#ffffff", "#edf3ff", "#f4f5f7", "#202833"),
-        "WorkspaceSelected": ("#ffffff", "#edf3ff", "#f4f5f7", "#202833"),
-        "WorkspaceHistory": ("#f3f4f6", "#ffffff", "#f3f4f6", "#202833"),
-        "WorkspaceLayer": ("#ffffff", "#f1f5fc", "#f4f5f7", "#202833"),
-        "WorkspaceLayerOpen": ("#eaf1fe", "#e2edff", "#f4f5f7", "#1d4790"),
-    }
-    for name, (normal, hover, disabled, ink) in variants.items():
+
+def install_button_background(app, style, palette, image_element):
+    accent, accent_ink = palette["accent"], palette["accent_fg"]
+    select, select_ink = palette["select_bg"], palette["select_fg"]
+    dark = luma(palette["base"]) <= 0.5
+    accent_hover = shade_hex(accent, 0.14 if dark else -0.14)
+    for name in _BUTTONS:
         button = name + ".TButton"
-        caption = name == "WorkspaceCaption"
-        padding = (5, 3) if caption else (10, 5)
-        style.configure(button, font=("Microsoft YaHei UI", 10), padding=padding, width=2 if caption else 0)
-        style.map(button, foreground=[("!disabled", ink), ("disabled", ink)])
-        key = (theme, name)
-        if key in app._sidebar_images:
+        caption = name.startswith("WorkspaceCaption")
+        primary = name in ("WorkspacePrimary", "WorkspaceCardPrimary")
+        danger = name == "WorkspaceCardDanger"
+        close = name == "WorkspaceCaptionClose"
+        selected = name in ("WorkspaceSelected", "WorkspaceLayerOpen")
+        on_panel = name.startswith("WorkspaceCard") or name == "WorkspaceHistory"
+        matte = palette["panel" if on_panel else "base"]
+        normal = accent if primary else select if selected else matte
+        ink = accent_ink if primary else select_ink if selected else palette["fg"]
+        hover, hover_ink = (accent, accent_ink) if selected else (select, select_ink)
+        if primary:
+            hover, hover_ink = accent_hover, accent_ink
+        elif danger:
+            normal, ink = ("#45252d", "#ffb4b4") if dark else ("#fef2f2", "#b91c1c")
+            hover, hover_ink = "#b91c1c", "#ffffff"
+        elif close:
+            ink = palette["muted"]
+            hover, hover_ink = "#dc2626", "#ffffff"
+        elif name in ("WorkspaceAction", "WorkspaceCardAction"):
+            normal = palette["entry_bg"]
+        border = normal if primary or selected or caption or name == "WorkspaceHistory" else palette["border"]
+        disabled = palette["panel"]
+        muted = palette["muted"]
+        aligned_left = name in ("WorkspaceHistory", "WorkspaceLayer", "WorkspaceLayerOpen", "WorkspaceSelected")
+        style.configure(button, background=normal, foreground=ink, bordercolor=border,
+                        lightcolor=normal, darkcolor=normal, focuscolor=accent,
+                        font=app.appearance.ui_font(bold=True if primary or danger else None),
+                        padding=(5, 3) if caption else (10, 5), width=2 if caption else 0,
+                        anchor="w" if aligned_left else "center")
+        style.map(button,
+                  background=[("disabled", disabled), ("pressed", hover), ("active", hover)],
+                  foreground=[("disabled", muted), ("pressed", hover_ink), ("active", hover_ink)])
+        if image_element is None:
             continue
-        graphics = []
-        for color, focused in ((normal, False), (hover, False), (disabled, False), (normal, True)):
-            matte = "#f3f4f6" if name.startswith("WorkspaceCard") or name == "WorkspaceHistory" else "#ffffff"
-            image = Image.new("RGB", (120, 120), matte)
-            outline = "#6e96dd" if focused else (
-                "#dce2eb" if name in ("WorkspaceAction", "WorkspaceCardAction", "WorkspaceCaption", "WorkspaceSelected", "WorkspaceLayer") else color
-            )
-            ImageDraw.Draw(image).rounded_rectangle((0, 0, 119, 119), radius=40,
-                                                     fill=color, outline=outline, width=4)
-            image = image.resize((30, 30), Image.Resampling.BOX)
-            graphics.append(ImageTk.PhotoImage(image, master=app.root))
-        element = name + ".rounded"
-        style.element_create(element, "image", graphics[0], ("disabled", graphics[2]),
-                             ("focus", graphics[3]), ("active", graphics[1]),
-                             border=10, sticky="nsew")
+        element = image_element(
+            name, "rounded", 30, matte, _rounded_rectangle(normal, border),
+            states=(
+                ("disabled", _rounded_rectangle(disabled, border)),
+                ("active", _rounded_rectangle(hover, hover)),
+                ("focus", _rounded_rectangle(normal, accent)),
+            ),
+            border=10, sticky="nsew",
+        )
         style.layout(button, [(element, {"sticky": "nsew", "children": [
             ("Button.padding", {"sticky": "nsew", "children": [
                 ("Button.label", {"sticky": "nsew"})]})]})])
-        app._sidebar_images[key] = graphics
 
 
-def install_field_styles(app, style):
-    from PIL import Image, ImageDraw, ImageTk
+def install_field_styles(app, style, palette, image_element):
+    fill, ink = palette["entry_bg"], palette["entry_fg"]
+    border, accent = palette["border"], palette["accent"]
+    font = app.appearance.ui_font()
+    for prefix, matte in (("Workspace", palette["base"]), ("WorkspaceCard", palette["panel"])):
+        for control in ("TEntry", "TCombobox"):
+            field = prefix + "." + control
+            style.configure(field, font=font, padding=(9, 5), foreground=ink,
+                            background=fill, fieldbackground=fill, insertcolor=ink, arrowcolor=ink,
+                            bordercolor=border, selectbackground=palette["select_bg"],
+                            selectforeground=palette["select_fg"])
+            style.map(field, fieldbackground=[("disabled", matte), ("readonly", fill)],
+                      foreground=[("disabled", palette["muted"]), ("readonly", ink)],
+                      bordercolor=[("focus", accent)])
+        if image_element is None:
+            continue
+        border_name = image_element(
+            prefix + "Field", "border", 30, matte, _rounded_rectangle(fill, border),
+            states=(("disabled", _rounded_rectangle(matte, border)), ("focus", _rounded_rectangle(fill, accent))),
+            border=10, sticky="nsew",
+        )
 
-    cache = getattr(app, "_workspace_field_images", {})
-    app._workspace_field_images = cache
-    theme = style.theme_use()
-    font = ("Microsoft YaHei UI", 10)
-    for control in ("Workspace.TCombobox", "Workspace.TEntry", "Workspace.TRadiobutton",
-                    "WorkspaceCard.TCombobox", "WorkspaceCard.TEntry", "Workspace.TCheckbutton"):
-        style.configure(control, font=font, foreground="#202833",
-                        background="#ffffff", fieldbackground="#ffffff",
-                        selectbackground="#eaf1fe", selectforeground="#1d4790")
-    if theme in cache:
-        return
+        def arrow(draw, disabled=False):
+            if disabled:
+                draw.rectangle((0, 0, 27, 27), fill=matte)
+            draw.line(((6, 11), (13, 18), (21, 11)),
+                      fill=palette["muted"] if disabled else ink, width=3, joint="curve")
 
-    def image(size, painter, matte="#ffffff"):
-        canvas = Image.new("RGB", (size * 4, size * 4), matte)
-        painter(ImageDraw.Draw(canvas))
-        return ImageTk.PhotoImage(canvas.resize((size, size), Image.Resampling.BOX),
-                                  master=app.root)
-
-    fields = []
-    for prefix, matte in (("Workspace", "#ffffff"), ("WorkspaceCard", "#f3f4f6")):
-        skins = []
-        for fill, border in (("#ffffff", "#dce2eb"), ("#ffffff", "#6e96dd"),
-                             ("#f4f5f7", "#dce2eb")):
-            skins.append(image(30, lambda d: d.rounded_rectangle(
-                (0, 0, 119, 119), radius=40, fill=fill, outline=border, width=4), matte))
-        border_name = prefix + "Field.border"
-        arrow_name = prefix + "Field.downarrow"
-        arrow = image(14, lambda d: d.line(((13, 22), (27, 36), (42, 22)),
-                                          fill="#35445b", width=6, joint="curve"))
-        style.element_create(border_name, "image", skins[0],
-                             ("disabled", skins[2]), ("focus", skins[1]),
-                             border=10, sticky="nsew")
-        style.element_create(arrow_name, "image", arrow, sticky="")
-        fields.extend((*skins, arrow))
-        for control, element in (("TEntry", "Entry"), ("TCombobox", "Combobox")):
-            children = []
-            if control == "TCombobox":
-                children.append((arrow_name, {"side": "right", "sticky": ""}))
-            children.append((element + ".textarea", {"sticky": "nsew"}))
-            style.configure(prefix + "." + control, padding=(9, 5))
-            style.layout(prefix + "." + control, [
+        arrow_name = image_element(
+            prefix + "Field", "downarrow", 14, fill, arrow,
+            states=(("disabled", lambda draw: arrow(draw, disabled=True)),),
+            sticky="",
+        )
+        for control in ("Entry", "Combobox"):
+            children = [(control + ".textarea", {"sticky": "nsew"})]
+            if control == "Combobox":
+                children.insert(0, (arrow_name, {"side": "right", "sticky": ""}))
+            style.layout(prefix + ".T" + control, [
                 (border_name, {"sticky": "nsew", "children": [
-                    (element + ".padding", {"sticky": "nsew", "children": children})
+                    (control + ".padding", {"sticky": "nsew", "children": children})
                 ]})
             ])
 
-    indicators = []
-    for control, shape in (("TRadiobutton", "Radio"), ("TCheckbutton", "Check")):
-        def indicator(draw, selected=False, focused=False, circle=shape == "Radio"):
-            outline = "#3666bb" if selected or focused else "#a5b0c1"
-            if circle:
-                draw.ellipse((5, 5, 58, 58), fill="#ffffff", outline=outline, width=5)
+    for canonical, matte in (("Radiobutton", palette["base"]), ("Checkbutton", palette["panel"])):
+        control = "Workspace.T" + canonical
+        style.configure(control, font=font, background=matte, foreground=palette["fg"],
+                        padding=(0, 3), indicatorbackground=fill, indicatorforeground=accent,
+                        bordercolor=border, focuscolor=accent)
+        style.map(control, background=[("active", matte)],
+                  foreground=[("disabled", palette["muted"])],
+                  indicatorbackground=[("selected", accent)],
+                  indicatorforeground=[("selected", palette["accent_fg"])])
+        if image_element is None:
+            continue
+
+        def indicator(draw, selected=False, focused=False):
+            outline = accent if selected or focused else border
+            if canonical == "Radiobutton":
+                draw.ellipse((2, 2, 29, 29), fill=fill, outline=outline, width=2)
                 if selected:
-                    draw.ellipse((17, 17, 46, 46), fill="#245ac1")
+                    draw.ellipse((8, 8, 23, 23), fill=accent)
             else:
-                draw.rounded_rectangle((5, 5, 58, 58), radius=12,
-                                       fill="#245ac1" if selected else "#ffffff",
-                                       outline=outline, width=5)
+                draw.rounded_rectangle((2, 2, 29, 29), radius=6, fill=accent if selected else fill,
+                                       outline=outline, width=2)
                 if selected:
-                    draw.line(((16, 31), (27, 42), (48, 20)), fill="#ffffff",
-                              width=6, joint="curve")
-        matte = "#f3f4f6" if shape == "Check" else "#ffffff"
-        normal = image(16, indicator, matte)
-        selected = image(16, lambda d: indicator(d, selected=True), matte)
-        focused = image(16, lambda d: indicator(d, focused=True), matte)
-        indicators.extend((normal, selected, focused))
-        name = "Workspace" + shape + ".indicator"
-        style.element_create(name, "image", normal, ("selected", selected), ("focus", focused))
-        canonical = "Radiobutton" if shape == "Radio" else "Checkbutton"
-        style.configure("Workspace." + control, padding=(0, 3))
-        style.layout("Workspace." + control, [(canonical + ".padding", {
+                    draw.line(((8, 15), (13, 21), (24, 10)),
+                              fill=palette["accent_fg"], width=3, joint="curve")
+
+        element = image_element(
+            "Workspace" + canonical, "indicator", 16, matte, indicator,
+            states=(("selected", lambda draw: indicator(draw, selected=True)),
+                    ("focus", lambda draw: indicator(draw, focused=True))),
+        )
+        style.layout(control, [(canonical + ".padding", {
             "sticky": "nsew", "children": [
-                (name, {"side": "left", "sticky": ""}),
+                (element, {"side": "left", "sticky": ""}),
                 (canonical + ".label", {"side": "left", "sticky": ""})
             ]})])
-    cache[theme] = [*fields, *indicators]
+
+
+def _apply_combobox_popup(root, palette, font):
+    options = {
+        "background": palette["entry_bg"], "foreground": palette["entry_fg"],
+        "selectBackground": palette["select_bg"], "selectForeground": palette["select_fg"],
+        "highlightThickness": 0, "font": font,
+    }
+    for option, value in options.items():
+        root.option_add("*TCombobox*Listbox." + option, value)
+
+    # The option database only applies when the listbox is created.
+    pending = root.winfo_children()
+    while pending:
+        widget = pending.pop()
+        pending.extend(widget.winfo_children())
+        if isinstance(widget, ttk.Combobox):
+            listbox = f"{widget}.popdown.f.l"
+            if root.tk.getboolean(root.tk.call("winfo", "exists", listbox)):
+                config = [item for option, value in options.items() for item in ("-" + option.lower(), value)]
+                root.tk.call(listbox, "configure", *config)
 
 
 def action(parent, label, command, style="WorkspaceAction.TButton"):
@@ -193,10 +315,13 @@ class Workspace:
         app.top = self.top
         self.top.pack(fill="both", expand=True)
         self.top.bind("<Destroy>", self.remove_traces, add="+")
-        self.history_controls = []
+        self._history_paths = []
         self.layer_controls = []
+        self.layer_details = []
+        self.layer_passwords = []
+        self._last_progress_step = None
+        self._log_reveal_job = None
         self.source_title = tk.StringVar(master=app.root)
-        self.result_path = tk.StringVar(master=app.root)
         if os.name == "nt":
             header = ttk.Frame(self.top, padding=(14, 3))
             header.pack(fill="x")
@@ -218,7 +343,7 @@ class Workspace:
 
     def build_rail(self):
         app = self.app
-        rail = ttk.Frame(self.shell, style="WorkspaceRail.TFrame", padding=(14, 15), width=158)
+        rail = ttk.Frame(self.shell, style="WorkspaceRail.TFrame", padding=(12, 15), width=178)
         rail.pack_propagate(False)
         rail.pack(side="left", fill="y")
         ttk.Label(rail, text="MultiExtract", style="WorkspaceBrand.TLabel").pack(anchor="w")
@@ -226,14 +351,26 @@ class Workspace:
             anchor="w", pady=(1, 20))
         self.choose = action(rail, "＋  新建任务", app._browse_file, "WorkspaceHistory.TButton")
         self.choose.pack(fill="x")
-        ttk.Label(rail, text="本次任务记录", style="WorkspaceRail.TLabel").pack(
+        ttk.Label(rail, text="历史任务", style="WorkspaceRail.TLabel").pack(
             anchor="w", pady=(20, 6))
-        self.history = ttk.Frame(rail, style="WorkspaceRail.TFrame")
-        self.history.pack(fill="x")
         footer = ttk.Frame(rail, style="WorkspaceRail.TFrame")
         footer.pack(side="bottom", fill="x")
         action(footer, "设置", app.open_settings, "WorkspaceHistory.TButton").pack(fill="x", pady=(0, 3))
         action(footer, "迷你模式", app.toggle_layout_mode, "WorkspaceHistory.TButton").pack(fill="x")
+        history_panel = ttk.Frame(rail, style="WorkspaceRail.TFrame")
+        history_panel.pack(fill="both", expand=True, pady=(0, 8))
+        self.history = ttk.Treeview(history_panel, show="tree", columns=("time",), selectmode="browse",
+                                    style="WorkspaceHistory.Treeview", takefocus=True)
+        self.history.column("#0", width=86, minwidth=52)
+        self.history.column("time", width=48, minwidth=42, stretch=False, anchor="e")
+        scrollbar = ttk.Scrollbar(history_panel, orient="vertical", command=self.history.yview)
+        self.history.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.history.pack(side="left", fill="both", expand=True)
+        self.history.bind("<<TreeviewSelect>>", self.select_history)
+        self.history.bind("<Button-3>", self.popup_history_menu)
+        self.history.bind("<Delete>", self.delete_selected_history)
+        self.history_menu = tk.Menu(self.history, tearoff=False)
 
     def build_content(self, scroll_type):
         app = self.app
@@ -246,6 +383,8 @@ class Workspace:
         self.log_button = action(header, "运行日志", self.toggle_logs)
         self.log_button.pack(side="right")
         action(header, "解压引擎", app.open_engine_picker).pack(side="right", padx=4)
+        self.theme_button = action(header, "", app.toggle_light_dark)
+        self.theme_button.pack(side="right", padx=(4, 0))
         ttk.Separator(main).pack(fill="x")
 
         # The footer is allocated first so the controls stay visible in a short window.
@@ -264,13 +403,13 @@ class Workspace:
         app.engine_state_label = label
 
         app._mk_progress_bars(body)
-        ttk.Label(body, text="解压过程", style="Step.TLabel").pack(anchor="w", pady=(15, 3))
+        layers_header = ttk.Frame(body)
+        layers_header.pack(fill="x", pady=(15, 3))
+        ttk.Label(layers_header, text="解压过程", style="Step.TLabel").pack(side="left")
+        self.layers_toggle = action(layers_header, "展开全部", self.toggle_all_layers)
+        self.layers_toggle.pack(side="right")
         app.steps_frame = ttk.Frame(body)
         app.steps_frame.pack(fill="x")
-        self.result_frame = ttk.Frame(body, style="WorkspaceCard.TFrame", padding=8)
-        self.result_text = self.fit_label(self.result_frame, var=self.result_path, chars=44, style="WorkspaceCard.TLabel")
-        self.result_text.pack(side="left", fill="x", expand=True)
-        action(self.result_frame, "打开结果", self.open_result, "WorkspaceCardAction.TButton").pack(side="right")
         self.logs = ttk.Frame(body)
         log_controls = ttk.Frame(self.logs)
         log_controls.pack(fill="x")
@@ -287,6 +426,7 @@ class Workspace:
         source.pack(fill="x", pady=(0, 6))
         self.source_picker = action(source, "选择压缩包", app._browse_file, "WorkspaceCardAction.TButton")
         self.source_picker.pack(side="right", padx=(8, 0))
+        self.result_button = action(source, "打开结果", self.open_result, "WorkspaceCardAction.TButton")
         self.fit_label(source, var=app.file_var, text="或拖入文件", chars=24,
                        style="WorkspaceCard.TLabel").pack(side="left", expand=True, fill="x")
 
@@ -313,7 +453,7 @@ class Workspace:
         preference.pack(side="left", padx=(8, 0))
         preference.bind("<<ComboboxSelected>>", app._on_engine_pref_change)
         app.go_btn = action(commands, "↑  开始解压", app._start, "WorkspaceCardPrimary.TButton")
-        app.cancel_btn = action(commands, "■  取消解压", app._cancel, "WorkspaceCardPrimary.TButton")
+        app.cancel_btn = action(commands, "■  取消解压", app._cancel, "WorkspaceCardDanger.TButton")
         app.cancel_btn.configure(state="disabled")
         app.go_btn.pack(side="right")
 
@@ -329,6 +469,7 @@ class Workspace:
         ttk.Checkbutton(self.options, style="Workspace.TCheckbutton", text="整理时删除顶层 JPG/JPEG",
                         variable=app.delete_final_jpg_var,
                         command=app._on_delete_final_jpg_change).pack(anchor="w")
+        app._make_auto_open_checkbutton(self.options, style="Workspace.TCheckbutton").pack(anchor="w")
 
     def select_layer_count(self, count):
         if not self.app.busy:
@@ -361,13 +502,17 @@ class Workspace:
             widget.destroy()
         app.rows = []
         self.layer_controls.clear()
+        self.layer_details.clear()
+        self.layer_passwords.clear()
+        app._password_fields.clear()
         self.open_layers.intersection_update(range(1, app.cnt.get() + 1))
         for index in range(1, app.cnt.get() + 1):
             slot = app._row_vars[index]
             row = ttk.Frame(app.steps_frame)
             row.pack(fill="x", pady=2)
             details = ttk.Frame(row, padding=(10, 4))
-            header = action(row, "", lambda i=index, d=details: self.toggle_layer(i, d), "WorkspaceLayer.TButton")
+            header = action(row, "", lambda i=index: self.set_layer_open(i, i not in self.open_layers),
+                            "WorkspaceLayer.TButton")
             self.layer_label(header, index)
             header.pack(fill="x")
             self.layer_controls.append(header)
@@ -378,27 +523,57 @@ class Workspace:
             ttk.Combobox(details, textvariable=slot["ext"], values=("zip", "rar", "7z"),
                          state="readonly", width=4, style="Workspace.TCombobox").pack(side="left")
             ttk.Label(details, text="密码（选填）").pack(side="left", padx=(8, 3))
-            app._password_combobox(details, slot["pw"], width=10,
-                                    style="Workspace.TCombobox").pack(side="left", fill="x", expand=True)
+            field, visibility = app._password_input(
+                details, index, slot["pw"], width=10,
+                style="Workspace.TCombobox", button_style="WorkspaceAction.TButton")
+            visibility.pack(side="right", padx=(4, 0))
+            field.pack(side="left", fill="x", expand=True)
+            self.layer_details.append(details)
+            self.layer_passwords.append(field)
             if index in self.open_layers:
                 details.pack(fill="x")
             app.rows.append({"idx": index, **slot})
         self.update_layer_states()
+        self.update_layers_toggle()
         self.scroll.bind_wheel(app.steps_frame)
 
-    def toggle_layer(self, index, details):
-        if index in self.open_layers:
-            self.open_layers.remove(index)
-            details.pack_forget()
-        else:
+    def update_layers_toggle(self):
+        self.layers_toggle.configure(text="收起全部" if len(self.open_layers) == len(self.layer_details) else "展开全部")
+
+    def set_layer_open(self, index, opened):
+        details = self.layer_details[index - 1]
+        if opened:
             self.open_layers.add(index)
             details.pack(fill="x")
+        else:
+            self.open_layers.discard(index)
+            details.pack_forget()
         self.layer_label(self.layer_controls[index - 1], index)
+        self.update_layers_toggle()
+
+    def toggle_all_layers(self):
+        opened = len(self.open_layers) < len(self.layer_details)
+        for index in range(1, len(self.layer_details) + 1):
+            self.set_layer_open(index, opened)
+
+    def focus_layer_password(self, index):
+        if not 1 <= index <= len(self.layer_passwords):
+            return
+        self.set_layer_open(index, True)
+        field = self.layer_passwords[index - 1]
+        field.update_idletasks()
+        canvas = self.scroll.canvas
+        bounds = canvas.bbox(self.scroll._win)
+        if bounds and bounds[3] > canvas.winfo_height():
+            top = field.winfo_rooty() - self.scroll.inner.winfo_rooty()
+            canvas.yview_moveto(max(0, top - 40) / bounds[3])
+        field.focus_set()
+        field.selection_range(0, "end")
 
     def layer_label(self, header, index):
         app = self.app
         current = getattr(app, '_cur_step', 0)
-        result = app._workspace_results.get(app.file_var.get())
+        result = app.task_history.result(app.file_var.get())
         if app.busy:
             state = "已完成" if index < current else "解压中" if index == current else "等待"
         elif result and index <= result["ok"]:
@@ -418,6 +593,7 @@ class Workspace:
     def toggle_logs(self, *, show=False):
         if self.logs.winfo_manager():
             if not show:
+                self.cancel_log_reveal()
                 self.logs.pack_forget()
                 self.log_button.configure(text="运行日志", style="WorkspaceAction.TButton")
             return
@@ -425,11 +601,17 @@ class Workspace:
         self.log_button.configure(text="收起日志", style="WorkspaceSelected.TButton")
 
         def reveal():
+            self._log_reveal_job = None
             if self.logs.winfo_manager():
                 self.logs.update_idletasks()
                 self.scroll.canvas.yview_moveto(1)
 
-        self.logs.after_idle(reveal)
+        self._log_reveal_job = self.top.after_idle(reveal)
+
+    def cancel_log_reveal(self):
+        if self._log_reveal_job is not None:
+            self.top.after_cancel(self._log_reveal_job)
+            self._log_reveal_job = None
 
     def toggle_options(self):
         if self.options.winfo_manager():
@@ -441,39 +623,115 @@ class Workspace:
         app = self.app
         source = app.file_var.get()
         self.source_title.set(Path(source).name if source else "选择或拖入压缩包")
-        if source:
-            app._workspace_history.pop(source, None)
-            app._workspace_history[source] = None
-        for widget in self.history_controls:
-            widget.destroy()
-        self.history_controls.clear()
-        for path in list(app._workspace_history)[-5:][::-1]:
-            title = Path(path).name
-            if len(title) > 20:
-                title = title[:17] + "…"
-            style = "WorkspaceSelected.TButton" if path == source else "WorkspaceHistory.TButton"
-            button = action(self.history, title, lambda item=path: app._load_file(item), style)
-            button.configure(width=18)
-            button.pack(fill="x", pady=1)
-            self.history_controls.append(button)
+        self.update_history()
         self.update_layer_states()
         self.update_result()
         self.update_actions()
 
+    def update_history(self):
+        records = [(path, timestamp, self.history_marker(result))
+                   for path, timestamp, result in self.app.task_history.ordered(include_results=True)]
+        if records != self._history_paths:
+            old_position = self.history.yview()[0]
+            self.history.delete(*self.history.get_children())
+            today = datetime.now().date()
+            for index, (path, timestamp, marker) in enumerate(records):
+                stamp = datetime.fromtimestamp(timestamp / 1_000_000_000)
+                time_text = stamp.strftime("%H:%M" if stamp.date() == today else "%m-%d")
+                self.history.insert("", "end", iid=str(index), text=marker + Path(path).name,
+                                    values=(time_text,))
+            self._history_paths = records
+            self.history.yview_moveto(old_position)
+        source = self.app.file_var.get()
+        row = next((str(i) for i, (path, _, _) in enumerate(records) if path == source), None)
+        if row is not None and self.history.selection() != (row,):
+            self.history.selection_set(row)
+        elif row is None and self.history.selection():
+            self.history.selection_remove(*self.history.selection())
+
+    def select_history(self, _event):
+        selected = self.history.selection()
+        if not selected:
+            return
+        path = self._history_paths[int(selected[0])][0]
+        if self.app.busy:
+            self.update_history()
+        elif path != self.app.file_var.get():
+            self.app._load_file(path, from_history=True)
+
+    @staticmethod
+    def history_marker(result):
+        if result is None:
+            return ""
+        if result.get("cancelled"):
+            return "◌ "
+        if result.get("error") or result["ok"] < result["total"] or not result["total"]:
+            return "✕ "
+        return "✓ "
+
+    def popup_history_menu(self, event):
+        row = self.history.identify_row(event.y)
+        source = self._history_paths[int(row)][0] if row else None
+        result = self.app.task_history.result(source)
+        output = result.get("open_dir") if result else None
+        parent = os.path.dirname(source) if source else None
+        menu = self.history_menu
+        menu.delete(0, "end")
+        for caption, path in (("打开结果文件夹", output), ("打开源文件位置", parent)):
+            menu.add_command(label=caption, state="normal" if path and os.path.isdir(path) else "disabled",
+                             command=lambda p=path: self.open_folder(p))
+        menu.add_separator()
+        menu.add_command(label="移除此记录", state="normal" if self.can_remove_history(source) else "disabled",
+                         command=lambda: self.remove_history(source))
+        menu.add_command(label="清空历史记录",
+                         state="normal" if self._history_paths and not self.app.busy else "disabled",
+                         command=self.clear_history)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def can_remove_history(self, source):
+        app = self.app
+        return bool(source) and not (app.busy and source == app._active_source)
+
+    def delete_selected_history(self, _event):
+        selected = self.history.selection()
+        if selected:
+            self.remove_history(self._history_paths[int(selected[0])][0])
+        return "break"
+
+    def remove_history(self, source):
+        if self.can_remove_history(source):
+            self.refresh_after_history_change(self.app.task_history.remove(source))
+
+    def clear_history(self):
+        if self.app.busy or not self._history_paths:
+            return
+        if messagebox.askyesno("清空历史记录", "确定清空所有任务历史记录？", parent=self.app.root):
+            if not self.app.busy:
+                self.refresh_after_history_change(self.app.task_history.clear())
+
+    def refresh_after_history_change(self, saved):
+        if saved:
+            self.update_history()
+            self.update_result()
+            self.update_layer_states()
+        else:
+            messagebox.showerror("任务历史", "无法更新任务历史记录。", parent=self.app.root)
+
     def update_result(self):
-        result = self.app._workspace_results.get(self.app.file_var.get())
+        result = self.app.task_history.result(self.app.file_var.get())
         path = result.get("open_dir") if result else None
         if path and os.path.isdir(path):
-            if self.result_path.get() != path:
-                self.result_path.set(path)
-            if not self.result_frame.winfo_manager():
-                self.result_frame.pack(fill="x", pady=(9, 0), before=self.logs
-                                       if self.logs.winfo_manager() else None)
+            if not self.result_button.winfo_manager():
+                self.result_button.pack(side="right", padx=(8, 0), after=self.source_picker)
         else:
-            self.result_frame.pack_forget()
+            self.result_button.pack_forget()
 
     def open_result(self):
-        result = self.app._workspace_results.get(self.app.file_var.get())
+        result = self.app.task_history.result(self.app.file_var.get())
         if result and result.get("open_dir") and os.path.isdir(result["open_dir"]):
             self.open_folder(result["open_dir"])
 
@@ -485,22 +743,24 @@ class Workspace:
         else:
             app.cancel_btn.pack_forget()
             app.go_btn.pack(side="right")
-            app.go_btn.configure(state="normal" if app.file_var.get() else "disabled")
+            app.go_btn.configure(state="normal" if os.path.isfile(app.file_var.get()) else "disabled")
         for count, button in self.layer_buttons.items():
             style = "WorkspaceSelected.TButton" if count == app.cnt.get() else "WorkspaceCardAction.TButton"
             saved = " ✓" if app.passwords.has_saved_preset(count) else ""
             button.configure(text=f"{count} 层{saved}", state="disabled" if app.busy else "normal",
                              style=style)
-        for control in (self.choose, self.source_picker, self.save_preset, *self.history_controls):
+        for control in (self.choose, self.source_picker, self.save_preset):
             control.configure(state="disabled" if app.busy else "normal")
 
     def progress_changed(self, *_):
-        self.update_actions()
-        self.update_layer_states()
-        self.update_result()
+        step = (self.app.busy, getattr(self.app, "_cur_step", 0))
+        if step != self._last_progress_step:
+            self._last_progress_step = step
+            self.update_layer_states()
 
     def remove_traces(self, event):
         if event.widget is self.top:
+            self.cancel_log_reveal()
             for variable, handle in self.traces:
                 variable.trace_remove("write", handle)
             self.traces.clear()

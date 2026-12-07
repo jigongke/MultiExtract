@@ -147,7 +147,7 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
         if fmt == "pea" and code in (-4, 0xFFFFFFFC):
             raise DecryptionError("cancelled", "用户取消 Pea 解密")
         if fmt == "enc" and code == 3:
-            raise DecryptionError("failed", ".enc 密码错误或文件格式无效")
+            raise DecryptionError("password_wrong", ".enc 密码错误或文件格式无效")
         if fmt == "enc" and code in (6, 7):
             raise DecryptionError("failed", ".enc 文件完整性校验失败")
         if code != 0:
