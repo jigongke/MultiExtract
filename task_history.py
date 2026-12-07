@@ -1,6 +1,6 @@
 ﻿"""Durable local task history, keyed by archive path."""
 
-from contextlib import closing
+from contextlib import closing, suppress
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,8 @@ class TaskHistory:
         try:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             with self._lock, closing(self._connect()) as db, db:
+                with suppress(sqlite3.Error):
+                    db.execute("PRAGMA journal_mode=WAL").fetchone()
                 db.execute("""CREATE TABLE IF NOT EXISTS tasks (
                     archive_key TEXT PRIMARY KEY, source TEXT NOT NULL,
                     recorded_at INTEGER NOT NULL, result TEXT
@@ -31,7 +33,10 @@ class TaskHistory:
             self.storage_error = True
 
     def _connect(self):
-        return sqlite3.connect(self.path, timeout=.25)
+        db = sqlite3.connect(self.path, timeout=.25)
+        with suppress(sqlite3.Error):
+            db.execute("PRAGMA synchronous=NORMAL")
+        return db
 
     @staticmethod
     def _key(source):
@@ -47,11 +52,10 @@ class TaskHistory:
                 return self._entries[self._key(source)][2]
             return None
 
-    def ordered(self):
+    def ordered(self, *, include_results=False):
         with self._lock:
-            return [(source, timestamp) for source, timestamp, _ in sorted(
-                self._entries.values(), key=lambda row: (-row[1], row[0])
-            )]
+            rows = sorted(self._entries.values(), key=lambda row: (-row[1], row[0]))
+            return rows if include_results else [(source, timestamp) for source, timestamp, _ in rows]
 
     def remember(self, source):
         """Record a newly selected archive. Revisiting a task is read-only."""
@@ -101,10 +105,27 @@ class TaskHistory:
             self._write("UPDATE tasks SET result=? WHERE archive_key=? AND recorded_at=?",
                         (json.dumps(snapshot, ensure_ascii=False), key, timestamp))
 
+    def remove(self, source):
+        with self._lock:
+            key = self._key(source)
+            if not self._write("DELETE FROM tasks WHERE archive_key=?", (key,)):
+                return False
+            self._entries.pop(key, None)
+            return True
+
+    def clear(self):
+        with self._lock:
+            if not self._write("DELETE FROM tasks", ()):
+                return False
+            self._entries.clear()
+            return True
+
     def _write(self, sql, args):
         try:
             with closing(self._connect()) as db, db:
                 db.execute(sql, args)
         except sqlite3.Error:
             self.storage_error = True
+            return False
+        return True
 

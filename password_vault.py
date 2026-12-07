@@ -249,7 +249,7 @@ class PasswordKeeper:
                 pending.close()
                 temp_path.unlink(missing_ok=True)
 
-    def _update(self, change=None):
+    def _update(self, change=None, *, forget_legacy=False):
         with self._lock:
             applied = False
             try:
@@ -271,14 +271,20 @@ class PasswordKeeper:
                         previous_formats = _preset_formats(state["presets"])
                     changed = change(state) if change else False
                     trimmed = _trim_history(state)
-                    applied = True
-                    self._state = state
                     if self._persistent_passwords:
                         needs_write = migrated or history_changed or changed or trimmed
                     else:
                         needs_write = previous_formats != _preset_formats(state["presets"])
-                    if needs_write:
+                    if not forget_legacy:
+                        applied = True
+                        self._state = state
+                    if needs_write or forget_legacy:
                         self._persist(state)
+                    if forget_legacy:
+                        self._legacy_file.unlink(missing_ok=True)
+                        for count in range(1, self._layer_limit + 1):
+                            (self.dir / f"layer_passwords_{count}.dpapi").unlink(missing_ok=True)
+                        self._state = state
                     self._saved_presets = set(state["presets"])
                     for path, original in migrated.items():
                         try:
@@ -288,7 +294,7 @@ class PasswordKeeper:
                             pass
                 return True
             except (OSError, ValueError):
-                if change and not applied:
+                if change and not applied and not forget_legacy:
                     change(self._state)
                     _trim_history(self._state)
                 return False
@@ -296,6 +302,22 @@ class PasswordKeeper:
     def choices(self):
         with self._lock:
             return list(reversed(self._state["entries"].values()))
+
+    def entry_count(self):
+        with self._lock:
+            return len(self._state["entries"])
+
+    def clear_history(self):
+        def change(state):
+            state["entries"].clear()
+            state["legacy_defaults"].clear()
+            state["presets"] = {
+                count: [(None, mode, extension) for _, mode, extension in profile]
+                for count, profile in state["presets"].items()
+            }
+            return True
+
+        return self._update(change, forget_legacy=True)
 
     def default_for(self, layer):
         with self._lock:

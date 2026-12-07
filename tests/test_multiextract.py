@@ -1,9 +1,11 @@
 import concurrent.futures
+from contextlib import closing, nullcontext
 import importlib.util
 import io
 import os
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import threading
 import time
@@ -11,12 +13,13 @@ import tkinter as tk
 from tkinter import ttk
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import warnings
 import zipfile
 
 import modern_ui
 import multiextract as mx
+import window_chrome
 from encrypted_archives import DecryptionError
 from password_vault import MAX_ENTRIES, PasswordKeeper
 from task_history import TaskHistory
@@ -336,6 +339,19 @@ class EngineTests(WorkspaceTest):
                 monitor.stop()
 
 
+    def test_progress_monitor_backs_off_after_slow_scans_and_recovers(self):
+        progress = Mock()
+        monitor = mx.ExtractProgressMonitor(10, self.output, progress_cb=progress)
+        monitor._running = True
+        with (patch.object(monitor._stop_event, 'wait', side_effect=[False, False, False, True]) as wait,
+              patch.object(mx, 'get_dir_size', side_effect=[3, 6, 9]) as size,
+              patch.object(mx.time, 'monotonic', side_effect=[0, .75, 4, 6, 11, 11.1])):
+            monitor._monitor_loop()
+        self.assertEqual(wait.call_args_list, [call(1), call(3), call(5), call(1)])
+        self.assertEqual(size.call_args_list, [call(self.output, monitor._stop_event)] * 3)
+        self.assertEqual([args[0] for args, _ in progress.call_args_list], [10, 20, 30])
+
+
 class PasswordAndHistoryTests(WorkspaceTest):
     def test_vault_reloads_history_and_preserves_presets_and_legacy_defaults(self):
         with patch.dict(os.environ, APPDATA=str(self.directory)):
@@ -361,6 +377,73 @@ class PasswordAndHistoryTests(WorkspaceTest):
                 self.assertNotIn('预设密码', keeper.file.read_text(encoding='utf-8'))
             saved_password = '预设密码' if os.name == 'nt' else ''
             self.assertEqual(reloaded.layer_profile(1), [(saved_password, 'force', '7z')])
+
+    def test_clear_password_history_keeps_preset_formats_and_prevents_legacy_reimport(self):
+        with patch.dict(os.environ, APPDATA=str(self.directory)):
+            keeper = PasswordKeeper(5)
+            legacy = keeper.dir / 'passwords.json'
+            legacy.write_text('{"1": ["legacy"]}', encoding='utf-8')
+            keeper = PasswordKeeper(5)
+            keeper.record_success('recent')
+            keeper.save_layer_profile(1, [('first', 'force', '7z')])
+            keeper.save_layer_profile(2, [('second', 'auto', 'rar'), ('first', 'force', 'zip')])
+            self.assertEqual(keeper.entry_count(), 4)
+            self.assertEqual(keeper.default_for(1), 'legacy')
+            legacy.write_text('{"2": ["from-another-instance"]}', encoding='utf-8')
+            self.assertTrue(keeper.clear_history())
+            self.assertFalse(legacy.exists())
+            for vault in (keeper, PasswordKeeper(5)):
+                self.assertEqual(vault.entry_count(), 0)
+                self.assertEqual(vault.choices(), [])
+                self.assertEqual(vault.default_for(1), '')
+                self.assertEqual(vault.default_for(2), '')
+                self.assertTrue(vault.has_saved_preset(1))
+                self.assertEqual(vault.layer_profile(1), [('', 'force', '7z')])
+                self.assertEqual(vault.layer_profile(2), [('', 'auto', 'rar'), ('', 'force', 'zip')])
+                self.assertIsNone(vault._state['presets']['1'][0][0])
+            self.assertTrue(keeper.clear_history())
+
+    def test_task_history_enables_wal_and_normal_sync(self):
+        db_path = self.directory / 'history.sqlite3'
+        history = TaskHistory(db_path)
+        self.assertFalse(history.storage_error)
+        with closing(history._connect()) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode').fetchone(), ('wal',))
+            self.assertEqual(db.execute('PRAGMA synchronous').fetchone(), (1,))
+
+    def test_task_history_works_when_pragma_is_unsupported(self):
+        class ConnectionWithoutPragmas(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql.startswith('PRAGMA'):
+                    raise sqlite3.OperationalError('pragma unavailable')
+                return super().execute(sql, *args)
+
+        db_path = self.directory / 'history.sqlite3'
+        archive = str(self.file('source.zip'))
+        connect = sqlite3.connect
+        with patch.object(sqlite3, 'connect',
+                          side_effect=lambda *args, **kw: connect(*args, factory=ConnectionWithoutPragmas, **kw)):
+            history = TaskHistory(db_path)
+            history.remember(archive)
+            self.assertFalse(history.storage_error)
+            self.assertIn(archive, TaskHistory(db_path))
+
+    def test_task_history_remove_and_clear_persist_and_ignore_late_results(self):
+        db_path = self.directory / 'history.sqlite3'
+        history = TaskHistory(db_path)
+        first, second = (str(self.file(name)) for name in ('source.zip', 'second.rar'))
+        history.begin(first)
+        history.remember(second)
+        self.assertTrue(history.remove(first))
+        history.finish(first, {'ok': 1, 'total': 1})
+        self.assertNotIn(first, history)
+        self.assertTrue(history.remove(first))
+        reloaded = TaskHistory(db_path)
+        self.assertNotIn(first, reloaded)
+        self.assertIn(second, reloaded)
+        self.assertTrue(history.clear())
+        self.assertEqual(history.ordered(), [])
+        self.assertEqual(TaskHistory(db_path).ordered(), [])
 
     def test_encrypted_containers_try_typed_then_history_and_record_used_password(self):
         for fmt, failure in (('enc', 'password_wrong'), ('pea', 'failed')):
@@ -498,6 +581,402 @@ class InterfaceAndPackagingTests(WorkspaceTest):
         self.addCleanup(root.destroy)
         root.withdraw()
         return root
+
+    def workbench(self):
+        root = self.tk_root()
+        self.enterContext(patch.dict(os.environ, APPDATA=str(self.directory)))
+        with (patch.dict(sys.modules, {'tkinterdnd2': None}),
+              patch.object(tk, 'Tk', return_value=root), patch.object(mx.EngineManager, 'auto_detect')):
+            app = mx.MainApp()
+
+        def cancel_callbacks():
+            for job in (app._pump_job, app._resize_job, app._system_theme_job):
+                if job is not None:
+                    root.after_cancel(job)
+            if app.settings_window is not None:
+                window = app.settings_window
+                for job in (window._live_job, window._save_job):
+                    if job is not None:
+                        window.win.after_cancel(job)
+
+        self.addCleanup(cancel_callbacks)
+        return app
+
+    def test_dwm_applies_colors_and_corners_with_legacy_dark_mode_fallback(self):
+        window = Mock()
+        window.winfo_id.return_value = 12
+        get_ancestor = Mock(return_value=34)
+        attributes = []
+
+        def set_attribute(hwnd, attribute, value, size):
+            attributes.append((hwnd, attribute, value._obj.value, size))
+            return -1 if attribute == 20 else 0
+
+        api = SimpleNamespace(user32=SimpleNamespace(GetAncestor=get_ancestor),
+                              dwmapi=SimpleNamespace(DwmSetWindowAttribute=Mock(side_effect=set_attribute)))
+        with patch.object(window_chrome.ctypes, 'windll', api, create=True):
+            window_chrome.apply_dwm_chrome(window, dark=True, border_color='#123456')
+            self.assertEqual([row[:3] for row in attributes],
+                             [(34, 20, 1), (34, 19, 1), (34, 33, 2), (34, 34, 0x563412)])
+            get_ancestor.assert_called_once_with(12, 2)
+            attributes.clear()
+            window_chrome.apply_dwm_chrome(window, rounded=False, border_color='#??????')
+            self.assertEqual([row[1:3] for row in attributes], [(20, 0), (19, 0)])
+        with patch.object(window_chrome.ctypes, 'windll', object(), create=True):
+            window_chrome.apply_dwm_chrome(window, dark=True)
+
+    def test_windows_taskbar_registration_shows_window_and_applies_chrome(self):
+        root = self.tk_root()
+        get_ancestor = Mock(return_value=34)
+        user32 = SimpleNamespace(GetAncestor=get_ancestor, GetWindowLongW=Mock(return_value=0x80),
+                                 SetWindowLongW=Mock(), ShowWindow=Mock(), ReleaseCapture=Mock(),
+                                 PostMessageW=Mock(), GetWindowRect=Mock(), MonitorFromWindow=Mock(),
+                                 GetMonitorInfoW=Mock())
+        app = SimpleNamespace(root=root, appearance=Mock(), _apply_window_chrome=Mock(),
+                              set_window_icon=Mock(), _on_close=Mock())
+        shell = ttk.Frame(root)
+        header = ttk.Frame(shell)
+        title = ttk.Label(header)
+        with patch.object(window_chrome.ctypes, 'windll', SimpleNamespace(user32=user32), create=True):
+            window_chrome.install_window_chrome(app, shell, header, title, modern_ui.action)
+            root.update_idletasks()
+        self.assertEqual(user32.ShowWindow.call_args_list, [call(34, 0), call(34, 5)])
+        user32.SetWindowLongW.assert_called_once_with(34, -20, 0x40000)
+        app._apply_window_chrome.assert_called_once_with(root, app.appearance.palette.return_value)
+        close = next(child for child in header.winfo_children() if child.cget('text') == '×')
+        self.assertEqual(close.cget('style'), 'WorkspaceCaptionClose.TButton')
+
+    def test_system_theme_reads_windows_preference_and_falls_back_to_light(self):
+        registry = SimpleNamespace(HKEY_CURRENT_USER=object(), OpenKey=Mock(return_value=nullcontext('key')),
+                                   QueryValueEx=Mock(side_effect=[(0, 4), (1, 4), OSError()]))
+        with patch.dict(sys.modules, winreg=registry), patch.object(mx.os, 'name', 'nt'):
+            self.assertTrue(mx.system_uses_dark_theme())
+            self.assertFalse(mx.system_uses_dark_theme())
+            self.assertFalse(mx.system_uses_dark_theme())
+        registry.OpenKey.assert_called_with(registry.HKEY_CURRENT_USER,
+                                           r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize')
+        registry.QueryValueEx.assert_called_with('key', 'AppsUseLightTheme')
+        with patch.object(mx.os, 'name', 'posix'):
+            self.assertFalse(mx.system_uses_dark_theme())
+
+    def test_system_theme_follows_changes_and_quick_toggle_saves_with_settings_open(self):
+        app = self.workbench()
+        app.open_settings('theme')
+        window = app.settings_window
+        with patch.object(mx, 'system_uses_dark_theme', return_value=True) as prefers_dark:
+            window.theme_var.set('system')
+            window._live()
+            self.assertEqual(mx.THEMES['system']['name'], '跟随系统')
+            self.assertIn('system', mx.THEME_ORDER)
+            self.assertEqual(app.appearance.palette(), app.appearance.palette('dark'))
+            self.assertEqual(app.workspace.theme_button.cget('text'), '☀ 浅色')
+            prefers_dark.return_value = False
+            if os.name == 'nt':
+                self.assertIsNotNone(app._system_theme_job)
+                app.root.after_cancel(app._system_theme_job)
+            app._check_system_theme()
+            self.assertEqual(app.appearance.palette(), app.appearance.palette('light'))
+            self.assertEqual(app.workspace.theme_button.cget('text'), '☾ 深色')
+            app.workspace.theme_button.invoke()
+            self.assertEqual(window.theme_var.get(), 'dark')
+            self.assertIsNone(app._system_theme_job)
+            self.assertEqual(mx.Settings(app.settings.path).get('theme'), 'dark')
+            window._cancel()
+            self.assertEqual(mx.Settings(app.settings.path).get('theme'), 'dark')
+            app.workspace.theme_button.invoke()
+            self.assertEqual(mx.Settings(app.settings.path).get('theme'), 'light')
+
+    def test_live_theme_and_fonts_update_settings_engine_and_existing_faq(self):
+        app = self.workbench()
+        app.open_settings('font')
+        app.open_engine_picker()
+        app._show_error_help()
+        window = app.settings_window
+        picker = app.engine_picker
+        dialog, faq = next(iter(app._error_faqs.items()))
+        with patch.object(mx, 'apply_dwm_chrome') as chrome:
+            window.theme_var.set('dark')
+            window.font_ui_size_var.set(17)
+            window.font_log_size_var.set(14)
+            pal = app.appearance.palette()
+            chrome.assert_has_calls([call(win, dark=True, border_color=pal['border'])
+                                     for win in (app.root, window.win, picker.win, dialog)])
+        for win in (window.win, picker.win, dialog):
+            self.assertEqual(win.cget('bg'), pal['base'])
+        for tab in window.TAB_KEYS:
+            self.assertEqual(window.tab_frame(tab).canvas.cget('bg'), pal['base'])
+        for widget in (window.engine_text, window.about_text, picker.info, faq, app.txt):
+            self.assertEqual(widget.cget('bg'), pal['log_bg'])
+            self.assertEqual(widget.cget('fg'), pal['log_fg'])
+        self.assertEqual(window.preview.cget('bg'), pal['panel'])
+        self.assertEqual(window.font_preview.cget('bg'), pal['panel'])
+        self.assertEqual(window.font_preview_log.cget('bg'), pal['log_bg'])
+        for widget, font in ((window.about_text, app.appearance.ui_font()),
+                             (picker.info, app.appearance.ui_font()),
+                             (faq, app.appearance.ui_font(-1)),
+                             (window.font_preview, app.appearance.ui_font()),
+                             (window.font_preview_log, app.appearance.log_font())):
+            self.assertEqual(tuple(map(str, app.root.tk.splitlist(widget.cget('font')))), tuple(map(str, font)))
+        dialog.destroy()
+        self.assertEqual(app._error_faqs, {})
+
+    def test_style_application_short_circuits_and_keys_on_palette_font_dpi_and_theme(self):
+        root = self.tk_root()
+        settings = mx.Settings(self.directory / 'config.json')
+        appearance = mx.Appearance(root, settings)
+        app = SimpleNamespace(root=root, appearance=appearance, _dpi_factor=Mock(return_value=1))
+        palette = appearance.apply_theme()
+        with (patch.object(modern_ui, 'install_button_background', wraps=modern_ui.install_button_background) as buttons,
+              patch.object(modern_ui, 'install_field_styles', wraps=modern_ui.install_field_styles) as fields,
+              patch.object(modern_ui, '_apply_combobox_popup', wraps=modern_ui._apply_combobox_popup) as popups):
+            modern_ui.apply_style(app, palette)
+            modern_ui.apply_style(app, dict(palette))
+            self.assertEqual((buttons.call_count, fields.call_count, popups.call_count), (1, 1, 1))
+            modern_ui.apply_style(app, palette, force=True)
+            settings.set('font_ui_size', 17)
+            modern_ui.apply_style(app, palette)
+            app._dpi_factor.return_value = 1.5
+            modern_ui.apply_style(app, palette)
+            palette = dict(palette, border='#123456')
+            modern_ui.apply_style(app, palette)
+            ttk.Style(root).theme_use('default')
+            modern_ui.apply_style(app, palette)
+            self.assertEqual((buttons.call_count, fields.call_count, popups.call_count), (6, 6, 6))
+            self.assertEqual(ttk.Style(root).configure('WorkspaceHistory.Treeview')['rowheight'], 36)
+
+    def test_button_styles_use_accent_hover_danger_close_and_entry_surfaces(self):
+        root = self.tk_root()
+        appearance = mx.Appearance(root, mx.Settings(self.directory / 'config.json'))
+        app = SimpleNamespace(root=root, appearance=appearance, _dpi_factor=lambda: 1)
+        style = ttk.Style(root)
+        for mode, hover in (('light', '#1f4da6'), ('dark', '#68abff')):
+            with self.subTest(mode=mode):
+                palette = appearance.apply_theme(appearance.palette(mode))
+                modern_ui.apply_style(app, palette)
+                for name in ('WorkspacePrimary.TButton', 'WorkspaceCardPrimary.TButton'):
+                    self.assertEqual(style.lookup(name, 'background', ('active',)), hover)
+                    self.assertEqual(style.lookup(name, 'foreground', ('active',)), palette['accent_fg'])
+                for name in ('WorkspaceAction.TButton', 'WorkspaceCardAction.TButton'):
+                    self.assertEqual(style.lookup(name, 'background'), palette['entry_bg'])
+                    self.assertEqual(style.lookup(name, 'bordercolor'), palette['border'])
+                self.assertEqual(style.lookup('WorkspaceCardDanger.TButton', 'background', ('active',)),
+                                 '#b91c1c')
+                self.assertEqual(style.lookup('WorkspaceCaptionClose.TButton', 'background', ('active',)),
+                                 '#dc2626')
+                self.assertEqual(style.lookup('WorkspaceCaptionClose.TButton', 'foreground', ('active',)),
+                                 '#ffffff')
+
+    def test_round_skin_draws_at_twice_size_and_resamples_with_lanczos(self):
+        if modern_ui.Image is None:
+            self.skipTest('Pillow unavailable')
+        root = self.tk_root()
+        appearance = mx.Appearance(root, mx.Settings(self.directory / 'config.json'))
+        app = SimpleNamespace(root=root, appearance=appearance, _dpi_factor=lambda: 1)
+        palette = appearance.apply_theme()
+        image = modern_ui.Image
+        with (patch.object(image, 'new', wraps=image.new) as new,
+              patch.object(image.Image, 'resize', autospec=True, side_effect=image.Image.resize) as resize):
+            modern_ui.apply_style(app, palette)
+        self.assertEqual({args[1] for args, _ in new.call_args_list}, {(60, 60), (28, 28), (32, 32)})
+        self.assertEqual({args[1] for args, _ in resize.call_args_list}, {(30, 30), (14, 14), (16, 16)})
+        self.assertTrue(all(args[2] == image.Resampling.LANCZOS for args, _ in resize.call_args_list))
+
+    def test_fit_label_caches_measurements_bounds_cache_and_refreshes_after_font_change(self):
+        root = self.tk_root()
+        content = 'MultiExtract ' * 5
+        variable = tk.StringVar(root, value=content)
+        label = mx.FitLabel(root, var=variable, font=('Arial', 8), chars=10)
+        with (patch.object(label, 'winfo_width', return_value=80) as width,
+              patch.object(label, '_measure', wraps=label._measure) as measure):
+            label._render()
+            shown = label.cget('text')
+            old_font = label._font
+            measure.reset_mock()
+            label._on_cfg()
+            variable.set(content)
+            measure.assert_not_called()
+            for pixels in range(10, 80):
+                width.return_value = pixels
+                label._render()
+            self.assertEqual(len(label._render_cache), 64)
+            width.return_value = 80
+            label.configure(font=('Arial', 24))
+            label.invalidate_font()
+            self.assertIsNot(label._font, old_font)
+            self.assertEqual(len(label._render_cache), 1)
+            self.assertLess(len(label.cget('text')), len(shown))
+        label.destroy()
+        self.assertFalse(variable.trace_info())
+
+    def test_history_menu_statuses_delete_and_confirmed_clear(self):
+        app = self.workbench()
+        workspace = app.workspace
+        history = app.task_history
+        paths = {name: str(self.file(f'{name}.zip')) for name in ('done', 'failed', 'partial', 'cancelled', 'new')}
+        result_dir = self.directory / 'results'
+        result_dir.mkdir()
+        outcomes = {
+            'done': {'ok': 1, 'total': 1, 'open_dir': str(result_dir)},
+            'failed': {'ok': 0, 'total': 1, 'error': True},
+            'partial': {'ok': 1, 'total': 2},
+            'cancelled': {'ok': 0, 'total': 1, 'cancelled': True},
+        }
+        for name, source in paths.items():
+            history.remember(source)
+            if name in outcomes:
+                history.finish(source, outcomes[name])
+        workspace.update_history()
+        tree = workspace.history
+        rows = {Path(tree.item(row, 'text').split()[-1]).stem: row for row in tree.get_children()}
+        self.assertEqual({name: tree.item(row, 'text') for name, row in rows.items()},
+                         {'done': '✓ done.zip', 'failed': '✕ failed.zip', 'partial': '✕ partial.zip',
+                          'cancelled': '◌ cancelled.zip', 'new': 'new.zip'})
+        menu = workspace.history_menu
+        event = SimpleNamespace(y=0, x_root=10, y_root=20)
+        with (patch.object(tree, 'identify_row', return_value=rows['done']) as identify,
+              patch.object(menu, 'tk_popup') as popup, patch.object(workspace, 'open_folder') as open_folder):
+            self.assertEqual(workspace.popup_history_menu(event), 'break')
+            popup.assert_called_once_with(10, 20)
+            self.assertEqual(menu.entrycget(0, 'label'), '打开结果文件夹')
+            self.assertEqual(menu.entrycget(1, 'label'), '打开源文件位置')
+            menu.invoke(0)
+            menu.invoke(1)
+            self.assertEqual(open_folder.call_args_list, [call(str(result_dir)), call(str(self.directory))])
+            identify.return_value = rows['failed']
+            app.busy = True
+            app._active_source = paths['failed']
+            workspace.popup_history_menu(event)
+            self.assertEqual(menu.entrycget(0, 'state'), 'disabled')
+            self.assertEqual(menu.entrycget(1, 'state'), 'normal')
+            self.assertEqual(menu.entrycget(3, 'state'), 'disabled')
+            self.assertEqual(menu.entrycget(4, 'state'), 'disabled')
+            app.busy = False
+
+        self.assertTrue(tree.bind('<Button-3>'))
+        self.assertTrue(tree.bind('<Delete>'))
+        app.file_var.set(paths['new'])
+        self.assertEqual(workspace.delete_selected_history(None), 'break')
+        self.assertNotIn(paths['new'], history)
+        self.assertEqual(app.file_var.get(), paths['new'])
+        with patch.object(mx.messagebox, 'askyesno', side_effect=[False, True]) as confirm:
+            workspace.clear_history()
+            self.assertTrue(tree.get_children())
+            workspace.clear_history()
+            self.assertFalse(tree.get_children())
+            self.assertEqual(confirm.call_count, 2)
+        self.assertEqual(TaskHistory(history.path).ordered(), [])
+
+    def test_password_visibility_is_per_layer_masks_candidates_and_survives_layout_rebuild(self):
+        app = self.workbench()
+        app.workspace.select_layer_count(2)
+        app.rows[0]['pw'].set('typed')
+        app.rows[1]['pw'].set('other')
+        first, second = app.workspace.layer_passwords
+        toggle = next(w for w in first.master.winfo_children()
+                      if isinstance(w, ttk.Button) and w.cget('text') == '隐藏')
+        self.assertEqual(first.cget('show'), '')
+        toggle.invoke()
+        self.assertEqual(toggle.cget('text'), '显示')
+        self.assertEqual(first.cget('show'), '•')
+        self.assertEqual(first.get(), 'typed')
+        self.assertFalse(first.cget('values'))
+        self.assertEqual(second.cget('show'), '')
+        app.toggle_layout_mode()
+        self.assertEqual(app._password_fields[0].cget('show'), '•')
+        app.toggle_layout_mode()
+        first = app.workspace.layer_passwords[0]
+        toggle = next(w for w in first.master.winfo_children()
+                      if isinstance(w, ttk.Button) and w.cget('text') == '显示')
+        toggle.invoke()
+        self.assertEqual(toggle.cget('text'), '隐藏')
+        self.assertEqual(first.cget('show'), '')
+        self.assertEqual(first.cget('values'), ('typed', 'other'))
+
+    def test_settings_clear_passwords_confirms_and_refreshes_fields_and_saved_profiles(self):
+        app = self.workbench()
+        app.rows[0]['pw'].set('saved')
+        app.rows[0]['mode'].set('force')
+        app.rows[0]['ext'].set('7z')
+        self.assertTrue(app._save_active_layer_profile(force=True))
+        app.workspace.select_layer_count(2)
+        app.rows[0]['pw'].set('unsaved')
+        app.open_settings('engine')
+        window = app.settings_window
+        button = window.clear_passwords_button
+        self.assertEqual(button.cget('text'), '清空记忆密码（1）')
+        self.assertIn('saved', app.workspace.layer_passwords[0].cget('values'))
+        with patch.object(mx.messagebox, 'askyesno', side_effect=[False, True]) as confirm:
+            button.invoke()
+            self.assertEqual(app.passwords.choices(), ['saved'])
+            button.invoke()
+            self.assertEqual(confirm.call_count, 2)
+        self.assertEqual(button.cget('text'), '清空记忆密码（0）')
+        self.assertEqual(str(button.cget('state')), 'disabled')
+        self.assertEqual(app.workspace.layer_passwords[0].cget('values'), ('unsaved',))
+        app.workspace.select_layer_count(1)
+        self.assertEqual(app.rows[0]['pw'].get(), '')
+        self.assertEqual(app.rows[0]['mode'].get(), 'force')
+        self.assertEqual(app.rows[0]['ext'].get(), '7z')
+        self.assertNotIn('saved', PasswordKeeper(5).choices())
+
+    def test_auto_open_option_persists_in_both_layouts_and_opens_only_full_success(self):
+        app = self.workbench()
+        result = {'ok': 2, 'total': 2, 'open_dir': str(self.directory), 'error': None}
+
+        def auto_open_check(container):
+            return next(w for w in container.winfo_children()
+                        if isinstance(w, ttk.Checkbutton) and w.cget('text') == '完成后自动打开结果目录')
+
+        def finish(outcome):
+            app.busy = True
+            app.done_ev.set()
+            app._finish(outcome)
+            self.assertFalse(app.done_ev.is_set())
+
+        self.assertFalse(mx.Settings(app.settings.path).get('auto_open_result'))
+        with (patch.object(mx, 'open_folder') as open_folder,
+              patch.object(mx.messagebox, 'showinfo')):
+            finish(result)
+            open_folder.assert_not_called()
+            app.open_settings()
+            auto_open_check(app.workspace.options).invoke()
+            app.settings_window._auto_save()
+            self.assertTrue(mx.Settings(app.settings.path).get('auto_open_result'))
+            for outcome in (dict(result, ok=1), dict(result, error='failure'), dict(result, cancelled=True),
+                            dict(result, open_dir=str(self.directory / 'missing')), dict(result, open_dir=None)):
+                finish(outcome)
+            open_folder.assert_not_called()
+            finish(result)
+            open_folder.assert_called_once_with(str(self.directory))
+            open_folder.reset_mock()
+            app.toggle_layout_mode()
+            self.assertTrue(app.auto_open_result_var.get())
+            finish(result)
+            open_folder.assert_called_once_with(str(self.directory))
+            auto_open_check(app._drawer_pw).invoke()
+            self.assertFalse(mx.Settings(app.settings.path).get('auto_open_result'))
+            open_folder.reset_mock()
+            finish(result)
+            open_folder.assert_not_called()
+
+    def test_drop_loads_first_valid_file_and_logs_counts_and_folder_feedback(self):
+        root = self.tk_root()
+        app = self.app()
+        app.root, app.busy = root, False
+        app._load_file = Mock()
+        first = self.file('压 缩 包.zip')
+        second = self.file('second.7z')
+        paths = (self.directory / 'missing', self.directory, first, second)
+        data = ' '.join('{' + p.as_posix() + '}' for p in paths)
+        app._on_drop(SimpleNamespace(data=data))
+        app._load_file.assert_called_once_with(first.as_posix())
+        self.assertIn(call('检测到 4 个拖入项，已载入首个文件：压 缩 包.zip'), app._log.call_args_list)
+        self.assertIn(call('暂不支持直接拖入文件夹，请拖入压缩包或加密文件'), app._log.call_args_list)
+        app._load_file.reset_mock()
+        app._log.reset_mock()
+        app._handle_dropped_paths([str(self.directory).encode('utf-8')])
+        app._load_file.assert_not_called()
+        app._log.assert_called_once_with('暂不支持直接拖入文件夹，请拖入压缩包或加密文件')
 
     def test_appearance_updates_existing_popdown_and_reuses_evicted_element(self):
         root = self.tk_root()

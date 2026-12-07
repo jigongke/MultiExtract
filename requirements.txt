@@ -1,0 +1,7 @@
+# 可选增强依赖（核心功能仅需 Python 标准库 + Tcl/Tk）
+# Pillow：提供圆角控件皮肤以及 JPG/BMP/WebP 自定义背景图支持
+Pillow>=10.0
+
+# 窗口拖放文件支持（Windows 可选安装其一）
+# tkinterdnd2
+# windnd

@@ -30,7 +30,7 @@ v3.2（历史）：
 """
 
 import sys, os, time, json, math, zipfile, base64, shutil, subprocess, queue, threading, traceback, logging, re, tempfile
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -55,15 +55,16 @@ except Exception:
 
 from tkinter import ttk, filedialog, messagebox
 
-from modern_ui import Workspace, apply_style
+from modern_ui import Workspace, apply_style, hex_to_rgb, luma, mix_hex, rgb_to_hex, shade_hex
 from password_vault import PasswordKeeper
 from task_history import TaskHistory
+from window_chrome import apply_dwm_chrome
 from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_container, encrypted_format
 
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.13"
+APP_VERSION = "3.5.14"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -515,13 +516,19 @@ class ExtractProgressMonitor:
         return 0.0
 
     def _monitor_loop(self):
+        scan_interval = 1.0
         while self._running:
             if self.cancel_event and self.cancel_event.is_set():
                 break
-            if self._stop_event.wait(1.0):
+            if self._stop_event.wait(scan_interval):
                 break
             try:
-                current_size = get_dir_size(self.outdir, self._stop_event)
+                scan_started = time.monotonic()
+                try:
+                    current_size = get_dir_size(self.outdir, self._stop_event)
+                finally:
+                    scan_elapsed = time.monotonic() - scan_started
+                    scan_interval = max(1.0, min(5.0, scan_elapsed * 4.0))
                 if self._stop_event.is_set():
                     break
                 current_time = time.time()
@@ -1220,6 +1227,7 @@ DEFAULT_SETTINGS = {
     'keep_final_only': True,
     'organize_final': True,
     'delete_final_jpg': False,
+    'auto_open_result': False,
     'final_outdir': '',
     'theme': 'light',
     'custom_image': '',
@@ -1241,6 +1249,7 @@ class Settings:
     def __init__(self, path=None):
         self.path = Path(path) if path else (app_data_dir() / 'config.json')
         self.data = dict(DEFAULT_SETTINGS)
+        self._save_lock = threading.Lock()
         self.load()
 
     def load(self):
@@ -1256,9 +1265,10 @@ class Settings:
 
     def save(self):
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2),
-                                 encoding='utf-8')
+            with self._save_lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_text(json.dumps(self.data.copy(), ensure_ascii=False, indent=2),
+                                     encoding='utf-8')
             return True
         except Exception:
             return False
@@ -1279,49 +1289,13 @@ class Settings:
 
 
 # ---------- 颜色工具 ----------
-def hex_to_rgb(c, default=(128, 128, 128)):
-    try:
-        s = str(c or '').strip()
-        if s.startswith('#'):
-            s = s[1:]
-        if len(s) == 3:
-            s = ''.join(ch * 2 for ch in s)
-        if len(s) < 6:
-            return default
-        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
-    except Exception:
-        return default
-
-
-def rgb_to_hex(rgb):
-    return '#%02x%02x%02x' % tuple(max(0, min(255, int(round(v)))) for v in list(rgb)[:3])
-
-
-def mix_hex(c1, c2, t):
-    a, b = hex_to_rgb(c1), hex_to_rgb(c2)
-    t = max(0.0, min(1.0, float(t)))
-    return rgb_to_hex([a[i] + (b[i] - a[i]) * t for i in range(3)])
-
-
-def shade_hex(c, amount):
-    """amount > 0 变亮，< 0 变暗"""
-    amount = max(-1.0, min(1.0, float(amount)))
-    if amount >= 0:
-        return mix_hex(c, '#ffffff', amount)
-    return mix_hex(c, '#000000', -amount)
-
-
-def luma(c):
-    r, g, b = hex_to_rgb(c)
-    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-
-
 def contrast_text(bg):
     return '#1b2430' if luma(bg) > 0.55 else '#f2f5f9'
 
 
 # ---------- 内置主题 ----------
 THEMES = {
+    'system': {'name': '跟随系统'},
     'light': {
         'name': '浅色',
         'base': '#f9faf6', 'panel': '#eef1eb', 'fg': '#1f2b25', 'muted': '#52635a',
@@ -1379,7 +1353,20 @@ THEMES = {
         'select_fg': '#10233d', 'progress': '#4caf50', 'file_progress': '#2196f3',
     },
 }
-THEME_ORDER = ('light', 'dark', 'eye', 'warm', 'ocean', 'violet', 'image')
+THEME_ORDER = ('system', 'light', 'dark', 'eye', 'warm', 'ocean', 'violet', 'image')
+
+
+def system_uses_dark_theme():
+    if os.name == 'nt':
+        try:
+            import winreg
+            path = r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                value, _ = winreg.QueryValueEx(key, 'AppsUseLightTheme')
+            return value == 0
+        except (ImportError, OSError):
+            pass
+    return False
 
 IMAGE_MODES = [
     ('cover',   '铺满窗口'),
@@ -1781,8 +1768,14 @@ class Appearance:
         return self.banner_h
 
     # ---------- 调色板 ----------
-    def palette(self):
+    def theme_key(self):
         key = self.get('theme') or 'light'
+        if key == 'system':
+            return 'dark' if system_uses_dark_theme() else 'light'
+        return key if key in THEMES else 'light'
+
+    def palette(self, key=None):
+        key = key or self.theme_key()
         if key == 'image':
             dom = self.dominant_color()
             pal = palette_from_color(dom or '#3a6ea8')
@@ -1807,8 +1800,9 @@ class Appearance:
         return pal
 
     # ---------- 应用到 ttk ----------
-    def apply_theme(self):
-        pal = self.palette()
+    def apply_theme(self, pal=None):
+        if pal is None:
+            pal = self.palette()
         root = self.root
         try:
             root.configure(bg=pal['base'])
@@ -1913,6 +1907,12 @@ class Appearance:
         return pal
 
 
+def apply_text_colors(widget, palette, font):
+    widget.configure(bg=palette['log_bg'], fg=palette['log_fg'], font=font,
+                     insertbackground=palette['log_fg'],
+                     selectbackground=palette['select_bg'], selectforeground=palette['select_fg'])
+
+
 # ============================================================
 #  七、设置窗口（主题 / 字体 / 引擎 / 关于）
 # ============================================================
@@ -1920,12 +1920,15 @@ class SettingsWindow:
     """独立设置窗口；改动实时预览，「确定/应用」后写入 config.json"""
 
     TAB_KEYS = ('theme', 'font', 'engine', 'about')
+    SETTING_KEYS = ('theme', 'custom_image', 'image_mode', 'image_dim', 'image_blend',
+                    'font_ui', 'font_ui_size', 'font_ui_bold', 'font_log', 'font_log_size',
+                    'engine_pref', 'engine')
 
     def __init__(self, app, tab=None):
         self.app = app
         self.root = app.root
-        self.draft = dict(app.settings.data)
-        self.original = dict(app.settings.data)
+        self.draft = {key: app.settings.get(key) for key in self.SETTING_KEYS}
+        self.original = dict(self.draft)
         self.win = tk.Toplevel(self.root)
         self.win.title('设置 — ' + APP_TITLE)
         # 窗口尺寸跟随屏幕自适应：小屏 / 高 DPI 下也不会把底部按钮栏挤出屏幕
@@ -1963,6 +1966,7 @@ class SettingsWindow:
             self.win.geometry('+%d+%d' % (max(0, x), max(0, y)))
         except Exception:
             pass
+        self.apply_theme_colors(self.app.appearance.palette())
 
     # ---------- 页签定位 ----------
     def tab_frame(self, key):
@@ -2202,9 +2206,12 @@ class SettingsWindow:
         ttk.Button(brows, text='重新检测', command=self._redetect).pack(side='left')
         ttk.Button(brows, text='打开引擎选择窗口...',
                    command=lambda: self.app.open_engine_picker()).pack(side='left', padx=6)
+        self.clear_passwords_button = ttk.Button(f, command=self._clear_remembered_passwords)
+        self.clear_passwords_button.grid(row=7, column=0, sticky='w', pady=(8, 0))
+        self.refresh_password_count()
         ttk.Label(f, text='提示：程序会自动识别 WinRAR、7-Zip、Bandizip，'
                           '任意安装其中一种即可；也可把便携版 exe 放到本程序同目录。',
-                  style='Hint.TLabel', wraplength=700, justify='left').grid(row=7, column=0,
+                  style='Hint.TLabel', wraplength=700, justify='left').grid(row=8, column=0,
                                                                             sticky='w', pady=(8, 0))
         f.columnconfigure(0, weight=1)
         sf.bind_wheel_tree()
@@ -2216,7 +2223,7 @@ class SettingsWindow:
         self.tab_about = sf
         f = ttk.Frame(sf.inner, padding=14)
         f.pack(fill='both', expand=True)
-        txt = tk.Text(f, wrap='word', relief='flat', borderwidth=0, height=18)
+        txt = self.about_text = tk.Text(f, wrap='word', relief='flat', borderwidth=0, height=18)
         txt.pack(fill='both', expand=True)
         about = (
             '%s  (v%s)\n'
@@ -2244,6 +2251,34 @@ class SettingsWindow:
         sf.bind_wheel_tree()
 
     # ---------- 交互 ----------
+    def refresh_password_count(self):
+        count = self.app.passwords.entry_count()
+        self.clear_passwords_button.configure(
+            text=f'清空记忆密码（{count}）',
+            state='normal' if count and not self.app.busy else 'disabled')
+
+    def _clear_remembered_passwords(self):
+        count = self.app.passwords.entry_count()
+        if self.app.busy or not count:
+            return
+        if not messagebox.askyesno('清空记忆密码', f'确定清空已记忆的 {count} 条密码？', parent=self.win):
+            return
+        if not self.app.busy and not self.app._clear_remembered_passwords():
+            messagebox.showerror('清空记忆密码', '无法保存密码清理结果。', parent=self.win)
+        self.refresh_password_count()
+
+    def apply_theme_colors(self, pal):
+        ap = self.app.appearance
+        self.win.configure(bg=pal['base'])
+        for tab in self.TAB_KEYS:
+            self.tab_frame(tab).canvas.configure(bg=pal['base'])
+        apply_text_colors(self.engine_text, pal, ap.ui_font())
+        apply_text_colors(self.about_text, pal, ap.ui_font())
+        self.preview.configure(bg=pal['panel'], fg=pal['fg'], font=ap.ui_font())
+        self.font_preview.configure(bg=pal['panel'], fg=pal['fg'], font=ap.ui_font())
+        self.font_preview_log.configure(bg=pal['log_bg'], fg=pal['log_fg'], font=ap.log_font())
+        self.app._apply_window_chrome(self.win, pal)
+
     def _pick_image(self):
         fp = filedialog.askopenfilename(
             title='选择背景图片',
@@ -2341,9 +2376,6 @@ class SettingsWindow:
 
     def _refresh_preview(self):
         ap = self.app.appearance
-        palette = ap.palette()
-        self.font_preview.configure(font=ap.ui_font(), bg=palette['panel'], fg=palette['fg'])
-        self.font_preview_log.configure(font=ap.log_font(), bg=palette['log_bg'], fg=palette['log_fg'])
         path = str(self.draft.get('custom_image') or '')
         self.image_info_var.set(ap.image_info if path else '未设置背景图片')
         try:
@@ -2397,7 +2429,7 @@ class SettingsWindow:
 
     def _restore_defaults(self):
         keep_engine = self.draft.get('engine', '')
-        self.draft = dict(DEFAULT_SETTINGS)
+        self.draft = {key: DEFAULT_SETTINGS[key] for key in self.SETTING_KEYS}
         self.draft['engine'] = keep_engine
         self.theme_var.set(self.draft['theme'])
         self.image_var.set('')
@@ -2531,20 +2563,26 @@ class FitLabel(ttk.Label):
         self._full = ''
         self._shown = None
         self._font = None
+        # Each cache belongs to the current font and pixel scaling.
+        self._render_cache = OrderedDict()
         try:
             self._full = var.get() if var is not None else text
         except Exception:
             self._full = text
         self.configure(text=self._full)
-        if var is not None:
-            try:
-                var.trace_add('write', self._on_var)
-            except Exception:
-                try:
-                    var.trace('w', lambda *a: self._on_var())
-                except Exception:
-                    pass
+        self._trace = var.trace_add('write', self._on_var) if var is not None else None
         self.bind('<Configure>', self._on_cfg, add='+')
+
+    def destroy(self):
+        if self._trace is not None:
+            self._src.trace_remove('write', self._trace)
+            self._trace = None
+        super().destroy()
+
+    def invalidate_font(self):
+        self._font = None
+        self._render_cache.clear()
+        self._render()
 
     # ---------- 内部 ----------
     def _on_var(self, *_a):
@@ -2584,25 +2622,35 @@ class FitLabel(ttk.Label):
         avail = w - 4
         if avail <= 4:
             return
-        if full and self._measure(full) <= avail:
-            out = full
-        elif not full:
-            out = ''
+        key = (full, avail)
+        if key in self._render_cache:
+            out = self._render_cache[key]
+            self._render_cache.move_to_end(key)
         else:
-            lo, hi = 0, len(full)
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if self._measure(full[:mid] + '\u2026') <= avail:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            out = (full[:lo] + '\u2026') if lo > 0 else '\u2026'
+            out = self._fit_text(full, avail)
+            self._render_cache[key] = out
+            if len(self._render_cache) > 64:
+                self._render_cache.popitem(last=False)
         if out != self._shown or force:
             self._shown = out
             try:
                 self.configure(text=out)
             except Exception:
                 pass
+
+    def _fit_text(self, full, avail):
+        if not full:
+            return ''
+        if self._measure(full) <= avail:
+            return full
+        lo, hi = 0, len(full)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._measure(full[:mid] + '\u2026') <= avail:
+                lo = mid
+            else:
+                hi = mid - 1
+        return full[:lo] + '\u2026'
 
 
 class ScrollBody(ttk.Frame):
@@ -2702,6 +2750,7 @@ class EnginePickerWindow:
             self.win.geometry('+%d+%d' % (max(0, x), max(0, y)))
         except Exception:
             pass
+        self.apply_theme_colors(app.appearance.palette())
 
     # ---------- 构建 ----------
     def _build(self):
@@ -2754,6 +2803,11 @@ class EnginePickerWindow:
         self.info = tk.Text(lf3, height=7, wrap='word', relief='solid', borderwidth=1)
         self.info.pack(fill='both', expand=True)
         self._refresh_info()
+
+    def apply_theme_colors(self, pal):
+        self.win.configure(bg=pal['base'])
+        apply_text_colors(self.info, pal, self.app.appearance.ui_font())
+        self.app._apply_window_chrome(self.win, pal)
 
     # ---------- 状态 ----------
     def _init_mode(self):
@@ -3137,9 +3191,12 @@ class MainApp:
         self.cancel_event = threading.Event()
         self._disk_lines = []
         self._resize_job = None
+        self._system_theme_job = None
+        self._applied_theme_key = None
         self._last_size = (0, 0)
         self.settings_window = None
         self.engine_picker = None
+        self._error_faqs = {}
         self.workspace = None
         self.task_history = TaskHistory(app_data_dir() / 'task_history.sqlite3')
         self._active_source = None
@@ -3332,6 +3389,15 @@ class MainApp:
 
     def _on_delete_final_jpg_change(self):
         self.settings.set('delete_final_jpg', bool(self.delete_final_jpg_var.get()))
+        self.settings.save()
+
+    def _make_auto_open_checkbutton(self, parent, **options):
+        return ttk.Checkbutton(parent, text='完成后自动打开结果目录',
+                               variable=self.auto_open_result_var,
+                               command=self._on_auto_open_result_change, **options)
+
+    def _on_auto_open_result_change(self):
+        self.settings.set('auto_open_result', bool(self.auto_open_result_var.get()))
         self.settings.save()
 
     def _organize_final_output(self, final_dir, outdir, res=None, *, delete_jpg=False):
@@ -3529,11 +3595,23 @@ class MainApp:
         self.appearance.draft = dict(draft) if draft is not None else None
         self._apply_appearance()
 
+    def toggle_light_dark(self):
+        theme = 'light' if luma(self.appearance.palette()['base']) <= 0.5 else 'dark'
+        self.settings.set('theme', theme)
+        self.settings.save()
+        if self.settings_window is not None:
+            self.settings_window.theme_var.set(theme)
+            self.settings_window.original['theme'] = theme
+            self.settings_window.draft['theme'] = theme
+        if self.appearance.draft is not None:
+            self.appearance.draft['theme'] = theme
+        self._apply_appearance()
+
     def commit_settings(self, draft, quiet=False):
         """确定 / 应用 / 自动记忆：写入 config.json 并立即生效"""
         draft = dict(draft or {})
         # 只有引擎相关项变化时才重新探测（避免拖动滑块时反复扫描磁盘）
-        engine_changed = any(str(self.settings.get(k) or '') != str(draft.get(k) or '')
+        engine_changed = any(k in draft and str(self.settings.get(k) or '') != str(draft[k] or '')
                              for k in ('engine', 'engine_pref'))
         self.settings.update(draft)
         self.settings.save()
@@ -3579,15 +3657,24 @@ class MainApp:
     def _apply_appearance(self, force=False):
         """把当前主题 / 字体 / 背景图应用到全部控件"""
         ap = self.appearance
-        pal = ap.apply_theme()
-        apply_style(self, pal)
+        theme_key = ap.theme_key()
+        pal = ap.apply_theme(ap.palette(theme_key))
+        apply_style(self, pal, force=force)
+        self._apply_window_chrome(self.root, pal)
+        for window in (self.settings_window, self.engine_picker):
+            if window is not None:
+                window.apply_theme_colors(pal)
+        for dialog, txt in self._error_faqs.items():
+            self._apply_faq_theme(dialog, txt, pal)
+        if self.workspace is not None:
+            self.workspace.theme_button.configure(
+                text='☀ 浅色' if luma(pal['base']) <= 0.5 else '☾ 深色')
+        self._applied_theme_key = theme_key
+        self._schedule_system_theme_check()
+        self._refresh_fit_labels(force)
         # 日志文本框（经典 Tk 控件，需要单独上色）
         try:
-            self.txt.configure(bg=pal['log_bg'], fg=pal['log_fg'],
-                               insertbackground=pal['fg'],
-                               selectbackground=pal['select_bg'],
-                               selectforeground=pal['select_fg'],
-                               font=ap.log_font())
+            apply_text_colors(self.txt, pal, ap.log_font())
         except Exception:
             pass
         # 背景图 + 卡片留白
@@ -3606,6 +3693,37 @@ class MainApp:
         except Exception:
             pass
         self._refresh_engine_label()
+
+    @staticmethod
+    def _apply_window_chrome(win, pal):
+        apply_dwm_chrome(win, dark=luma(pal['base']) <= 0.5, border_color=pal['border'])
+
+    def _schedule_system_theme_check(self):
+        if os.name == 'nt' and self.appearance.get('theme') == 'system':
+            if self._system_theme_job is None:
+                self._system_theme_job = self.root.after(1000, self._check_system_theme)
+        elif self._system_theme_job is not None:
+            self.root.after_cancel(self._system_theme_job)
+            self._system_theme_job = None
+
+    def _check_system_theme(self):
+        self._system_theme_job = None
+        if self.appearance.theme_key() != self._applied_theme_key:
+            self._apply_appearance()
+        else:
+            self._schedule_system_theme_check()
+
+    def _refresh_fit_labels(self, force):
+        key = (self._applied_theme_key, self.appearance.ui_font(), self._dpi_factor())
+        if not force and key == getattr(self, '_fit_font_key', None):
+            return
+        self._fit_font_key = key
+        pending = [self.top]
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, FitLabel):
+                widget.invalidate_font()
+            pending.extend(widget.winfo_children())
 
     def _relayout_background(self, force=False):
         if getattr(self, 'top', None) is None:
@@ -3657,6 +3775,9 @@ class MainApp:
         if self._resize_job is not None:
             self.root.after_cancel(self._resize_job)
             self._resize_job = None
+        if self._system_theme_job is not None:
+            self.root.after_cancel(self._system_theme_job)
+            self._system_theme_job = None
         self._save_active_layer_profile()
         try:
             self.settings.set('window_geometry', self.root.geometry())
@@ -3701,6 +3822,7 @@ class MainApp:
         self.keep_final_var = tk.BooleanVar(value=bool(self.settings.get('keep_final_only')))
         self.organize_var = tk.BooleanVar(value=bool(self.settings.get('organize_final')))
         self.delete_final_jpg_var = tk.BooleanVar(value=bool(self.settings.get('delete_final_jpg')))
+        self.auto_open_result_var = tk.BooleanVar(value=bool(self.settings.get('auto_open_result')))
 
         # 双轨进度
         self.progress_var = tk.DoubleVar(value=0)
@@ -3723,6 +3845,8 @@ class MainApp:
 
         self._layer_vars_by_count = {}
         self._saved_layer_profiles = {}
+        self._password_fields = []
+        self._hidden_password_layers = set()
         self._load_layer_profile(self.cnt.get())
 
     def _dpi_factor(self):
@@ -4082,6 +4206,7 @@ class MainApp:
         ttk.Checkbutton(self._drawer_pw, text='整理时删除顶层 JPG/JPEG',
                         variable=self.delete_final_jpg_var,
                         command=self._on_delete_final_jpg_change).pack(anchor='w', pady=(3, 0))
+        self._make_auto_open_checkbutton(self._drawer_pw).pack(anchor='w', pady=(3, 0))
 
         # 最终输出到（迷你舱里也保留，否则 organize 没法指定位置）
         fo = ttk.Frame(self._drawer_pw)
@@ -4307,13 +4432,7 @@ class MainApp:
             dlg.resizable(True, True)
             pad = ttk.Frame(dlg, padding=10)
             pad.pack(fill='both', expand=True)
-            pal = self.appearance.palette()
-            dlg.configure(bg=pal['base'])
-            txt = tk.Text(pad, wrap='word', font=self.appearance.ui_font(-1),
-                          bg=pal['log_bg'], fg=pal['log_fg'],
-                          insertbackground=pal['fg'],
-                          selectbackground=pal['select_bg'],
-                          selectforeground=pal['select_fg'])
+            txt = tk.Text(pad, wrap='word')
             sb = ttk.Scrollbar(pad, command=txt.yview)
             txt.configure(yscrollcommand=sb.set)
             txt.pack(side='left', fill='both', expand=True)
@@ -4327,8 +4446,17 @@ class MainApp:
             x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
             y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2
             dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self._apply_faq_theme(dlg, txt, self.appearance.palette())
+            self._error_faqs[dlg] = txt
+            dlg.bind('<Destroy>', lambda event: self._error_faqs.pop(dlg, None)
+                     if event.widget is dlg else None, add='+')
         except Exception:
             pass
+
+    def _apply_faq_theme(self, dialog, txt, pal):
+        dialog.configure(bg=pal['base'])
+        apply_text_colors(txt, pal, self.appearance.ui_font(-1))
+        self._apply_window_chrome(dialog, pal)
 
     def _choose_engine(self):
         fp = filedialog.askopenfilename(
@@ -4385,6 +4513,7 @@ class MainApp:
             return True
         if self.passwords.save_layer_profile(count, profile):
             self._saved_layer_profiles[count] = profile
+            self._refresh_password_count()
             if os.name != 'nt' and any(password for password, _, _ in profile):
                 self._log('已保存当前层数的格式设置，密码仅在本次会话中保留。')
             return True
@@ -4397,9 +4526,59 @@ class MainApp:
         return list(dict.fromkeys([*values, *(password for password in drafts if password)]))
 
     def _password_combobox(self, parent, variable, **options):
-        field = ttk.Combobox(parent, textvariable=variable, values=self._password_choices(), **options)
-        field.configure(postcommand=lambda: field.configure(values=self._password_choices()))
+        field = ttk.Combobox(parent, textvariable=variable, **options)
+        self._password_fields.append(field)
+        self._refresh_password_field(field)
+        field.configure(postcommand=lambda: self._refresh_password_field(field))
         return field
+
+    def _refresh_password_field(self, field):
+        # Tk masks the entry only, so keep candidates out of the masked dropdown.
+        field.configure(values=() if field.cget('show') else self._password_choices())
+
+    def _password_input(self, parent, index, variable, *, button_style='TButton', **options):
+        hidden = index in self._hidden_password_layers
+        field = self._password_combobox(parent, variable, show='•' if hidden else '', **options)
+        toggle = ttk.Button(parent, text='显示' if hidden else '隐藏', width=4, style=button_style)
+
+        def change_visibility():
+            if field.cget('show'):
+                self._hidden_password_layers.discard(index)
+                field.configure(show='')
+                toggle.configure(text='隐藏')
+            else:
+                self._hidden_password_layers.add(index)
+                field.configure(show='•')
+                toggle.configure(text='显示')
+            self._refresh_password_field(field)
+
+        toggle.configure(command=change_visibility)
+        return field, toggle
+
+    def _refresh_password_count(self):
+        window = getattr(self, 'settings_window', None)
+        if window is not None:
+            window.refresh_password_count()
+
+    def _clear_remembered_passwords(self):
+        remembered = set(self.passwords.choices())
+        if not self.passwords.clear_history():
+            return False
+        for count, slots in self._layer_vars_by_count.items():
+            saved = self._saved_layer_profiles[count]
+            remembered.update(password for password, _, _ in saved if password)
+            self._saved_layer_profiles[count] = [
+                ('', mode, ext) for _, mode, ext in saved
+            ]
+        for slots in self._layer_vars_by_count.values():
+            for slot in slots.values():
+                if slot['pw'].get() in remembered:
+                    slot['pw'].set('')
+        for field in self._password_fields:
+            self._refresh_password_field(field)
+        if self.workspace is not None:
+            self.workspace.update_actions()
+        return True
 
     def _rebuild_steps(self):
         if self.workspace is not None:
@@ -4407,6 +4586,7 @@ class MainApp:
             return
         for w in self.steps_frame.winfo_children():
             w.destroy()
+        self._password_fields.clear()
         self.rows = []
         n = self.cnt.get()
         for i in range(1, n + 1):
@@ -4435,8 +4615,9 @@ class MainApp:
             line2.pack(fill='x', pady=(1, 3))
             ttk.Label(line2, text='\u672C\u5C42\u5BC6\u7801:', width=10,
                       style='Hint.TLabel').pack(side='left')
-            self._password_combobox(line2, pw, width=12).pack(
-                side='left', fill='x', expand=True, padx=(0, 2))
+            field, visibility = self._password_input(line2, i, pw, width=12)
+            visibility.pack(side='right', padx=(4, 0))
+            field.pack(side='left', fill='x', expand=True, padx=(0, 2))
             self.rows.append({'mode': mode, 'ext': ext, 'pw': pw, 'idx': i})
         self._bind_steps_wheel()
 
@@ -4450,23 +4631,36 @@ class MainApp:
                 pass
         try:
             import windnd
-            windnd.hook_dropfiles(self.root, func=lambda fs: self._load_file(self._first(fs)))
+            windnd.hook_dropfiles(self.root, func=self._handle_dropped_paths)
         except Exception:
             self._log('窗口拖拽不可用，请用"浏览"或把文件拖到 .exe 图标。')
 
     @staticmethod
-    def _first(files):
-        for raw in files or []:
-            fp = raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
-            fp = fp.strip('{}').strip('"')
-            if os.path.isfile(fp):
-                return fp
-        return None
+    def _drop_path(raw):
+        if isinstance(raw, bytes):
+            try:
+                raw = raw.decode('utf-8')
+            except UnicodeDecodeError:
+                raw = raw.decode('mbcs' if os.name == 'nt' else 'utf-8', errors='replace')
+        path = str(raw)
+        if path.startswith(('{', '"')) and not os.path.exists(path):
+            return path.strip('{}').strip('"')
+        return path
 
     def _on_drop(self, ev):
-        fp = self._first(self.root.tk.splitlist(ev.data or ''))
+        self._handle_dropped_paths(self.root.tk.splitlist(ev.data or ''))
+
+    def _handle_dropped_paths(self, files):
+        if self.busy:
+            return
+        paths = [self._drop_path(raw) for raw in files or ()]
+        fp = next((path for path in paths if os.path.isfile(path)), None)
         if fp:
             self._load_file(fp)
+            if len(paths) > 1:
+                self._log(f'检测到 {len(paths)} 个拖入项，已载入首个文件：{os.path.basename(fp)}')
+        if any(os.path.isdir(path) for path in paths):
+            self._log('暂不支持直接拖入文件夹，请拖入压缩包或加密文件')
 
     def _log(self, s):
         self.logq.put(s)
@@ -4673,6 +4867,7 @@ class MainApp:
 
         self.cancel_event.clear()
         self.busy = True
+        self._refresh_password_count()
         self.go_btn.configure(state='disabled')
         self.cancel_btn.configure(state='normal')
         self._active_source = fp
@@ -5118,23 +5313,21 @@ class MainApp:
 
     def _finish(self, res):
         self.busy = False
+        self._refresh_password_count()
         self.go_btn.configure(state='normal')
         self.cancel_btn.configure(state='disabled')
         if self._active_source:
             self.task_history.finish(self._active_source, res)
         self._show_task_result(res)
         if self.workspace is not None:
+            self.workspace.update_history()
             self.workspace.update_actions()
             self.workspace.update_result()
             if res.get('password_layer'):
                 self.workspace.focus_layer_password(res['password_layer'])
             elif res.get('error'):
                 self.workspace.toggle_logs(show=True)
-            self.result = None
-            self.done_ev.clear()
-            return
-
-        if res.get('cancelled'):
+        elif res.get('cancelled'):
             self.progress_label.set('已取消')
             messagebox.showinfo('取消', f'任务已取消（已完成 {res["ok"]}/{res["total"]} 层）。')
         elif res['error']:
@@ -5146,14 +5339,18 @@ class MainApp:
             if ok > 0:
                 self.progress_label.set('完成 ✓')
                 messagebox.showinfo('完成', f'解压完成：{ok}/{n} 层成功。\n产物目录：{res["open_dir"]}')
-                od = res['open_dir']
-                if od and os.path.isdir(od):
-                    self.root.after(400, lambda: open_folder(od))
             elif n > 0:
                 self.progress_label.set('失败')
                 messagebox.showwarning('未完成', '没有任何一层解压成功，请看日志。')
+        self._maybe_open_result(res)
         self.result = None
         self.done_ev.clear()
+
+    def _maybe_open_result(self, res):
+        path = res.get('open_dir')
+        if (self.settings.get('auto_open_result') and not res.get('cancelled') and not res.get('error')
+                and res['ok'] == res['total'] and res['total'] > 0 and path and os.path.isdir(path)):
+            open_folder(path)
 
 
 def main():
