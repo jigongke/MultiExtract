@@ -1,15 +1,22 @@
 """Adapters for authenticated S.S.E. and PEA file containers."""
 
+import ntpath
 import os
 import shutil
+import stat
 import subprocess
 import time
-from pathlib import Path
+import zipfile
+import zlib
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 
 
 DECRYPTION_LABELS = {"enc": "S.S.E. (.enc)", "pea": "PeaZip (.pea)"}
 SSE_MAGIC = b"SSEFE"
+SSE_ASSETS = Path(__file__).resolve().parent / "sse"
+SSE_PASSWORD_ENV = "_MULTIEXTRACT_SSE_PASSPHRASE"
+_windows_reserved = getattr(ntpath, "isreserved", lambda name: PureWindowsPath(name).is_reserved())
 
 
 class DecryptionError(Exception):
@@ -66,6 +73,55 @@ def _pea_executable():
     ])
 
 
+def _sse_command(source):
+    helper = SSE_ASSETS / "native" / "SseV4.exe"
+    jar = SSE_ASSETS / "ssefenc.jar"
+    if os.name == "nt" and helper.is_file():
+        try:
+            with source.open("rb") as stream:
+                header = stream.read(7)
+        except OSError as exc:
+            raise DecryptionError("failed", "无法读取 .enc 文件头") from exc
+        if header == SSE_MAGIC + b"\x04\x00":
+            return [str(helper)], True
+        if not jar.is_file():
+            raise DecryptionError("unsupported", "此 Windows 版支持 S.S.E. v4 AES-256；旧格式或其他算法可使用 v3.5.15")
+
+    if jar.is_file():
+        java = _java_executable()
+        if java:
+            return [java, "-Djava.awt.headless=true", "-Xmx2g", "-jar", str(jar),
+                    "dec", "--no-repair", "--password-env", SSE_PASSWORD_ENV], False
+        raise DecryptionError("missing", "源码版的 S.S.E. 解密组件需要 Java 11 或以上版本")
+    raise DecryptionError("missing", "未找到 .enc 解密组件，请重新下载程序")
+
+
+def _extract_sse_zip(archive, output, stop_event):
+    try:
+        with zipfile.ZipFile(archive) as package:
+            for member in package.infolist():
+                name = member.orig_filename
+                parts = (name[:-1] if member.is_dir() else name).split("/")
+                kind = stat.S_IFMT(member.external_attr >> 16)
+                if ("\\" in name or any(part in ("", ".", "..") or _windows_reserved(part) for part in parts)
+                        or kind not in (0, stat.S_IFDIR if member.is_dir() else stat.S_IFREG)):
+                    raise DecryptionError("failed", ".enc 内含不安全的文件路径或链接，未发布产物")
+                if stop_event.is_set():
+                    raise DecryptionError("cancelled", "用户取消操作")
+                target = output.joinpath(*parts)
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with package.open(member) as src, target.open("xb") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        if stop_event.is_set():
+                            raise DecryptionError("cancelled", "用户取消操作")
+                        dst.write(chunk)
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
+        raise DecryptionError("failed", "无法提取已验证的 .enc 内容，请检查文件格式和可用磁盘空间") from exc
+
+
 def _run_decryptor(args, fmt, cwd, env, stop_event, timeout):
     if stop_event.is_set():
         raise DecryptionError("cancelled", "用户取消操作")
@@ -101,18 +157,14 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
     source = Path(source).resolve()
     destination = Path(destination).absolute()
     env = os.environ.copy()
+    native_sse = False
 
     if fmt == "enc":
-        java = _java_executable()
-        jar = Path(__file__).resolve().parent / "sse" / "ssefenc.jar"
-        if not java or not jar.is_file():
-            raise DecryptionError("missing", "需要 Java 11 或以上版本及随软件附带的 S.S.E. 解密组件")
         if not password:
             raise DecryptionError("password_required", "请填写这一层的 .enc 解密密码")
-        # The secret is passed to the Java child only, never in the command line.
-        env["_MULTIEXTRACT_SSE_PASSPHRASE"] = password
-        invoke = [java, "-Djava.awt.headless=true", "-Xmx2g", "-jar", str(jar),
-                  "dec", "--no-repair", "--password-env", "_MULTIEXTRACT_SSE_PASSPHRASE"]
+        invoke, native_sse = _sse_command(source)
+        # The secret stays out of the command line for both S.S.E. backends.
+        env[SSE_PASSWORD_ENV] = password
     else:
         pea = _pea_executable()
         if not pea:
@@ -124,13 +176,14 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
     with TemporaryDirectory(prefix=".decrypt-", dir=destination.parent) as tmp:
         staging = Path(tmp)
         output = staging / "output"
-        if source.suffix.lower() != "." + fmt:
+        if not native_sse and source.suffix.lower() != "." + fmt:
             renamed = staging / source.with_suffix("." + fmt).name
             stage_input(source, renamed)
             source = renamed
         if fmt == "enc":
             output.mkdir()
-            args = invoke + ["-o", str(output), str(source)]
+            archive = staging / "payload.zip"
+            args = invoke + ([str(source), str(archive)] if native_sse else ["-o", str(output), str(source)])
         else:
             # UNPEA creates the named directory itself.
             args = invoke + [str(source), str(output), "RESETDATE", "RESETATTR",
@@ -150,10 +203,16 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
             raise DecryptionError("cancelled", "用户取消 Pea 解密")
         if fmt == "enc" and code == 3:
             raise DecryptionError("password_wrong", ".enc 密码错误或文件格式无效")
+        if native_sse and code == 4:
+            raise DecryptionError("unsupported", ".enc 文件头无效，或密钥派生参数超出支持范围")
+        if native_sse and code == 7:
+            raise DecryptionError("failed", "读取 .enc 或写入解密临时文件失败，请检查访问权限和可用空间")
         if fmt == "enc" and code in (6, 7):
             raise DecryptionError("failed", ".enc 文件完整性校验失败")
         if code != 0:
             raise DecryptionError("failed", f"{DECRYPTION_LABELS[fmt]} 解密未成功（退出码 {code}）")
+        if native_sse:
+            _extract_sse_zip(archive, output, stop_event)
 
         if output.is_symlink() or output.is_junction():
             raise DecryptionError("failed", "解密工具输出目录无效")

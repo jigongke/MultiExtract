@@ -5,7 +5,7 @@
 ## 核心特性
 
 - **多层自动破壳（最多 5 层）**：自动识别并逐层解压 `ZIP`、`RAR`、`7z` 及其分卷（`.7z.001`、`.zip.001`、`.part01.rar` 等），遇到改后缀或伪装文件时自动识别真实文件头，并支持 MP4 内嵌 ZIP 与深度扫描切包。
-- **加密容器支持**：内置 S.S.E.（`.enc`）解密组件（需本机 Java 11+），支持 PeaZip（`.pea`）后台独立桌面无人值守解密，并自动复用密码库候选。
+- **加密容器支持**：Windows 发布版内置 S.S.E. v4 AES-256（`.enc`）解密组件，无需安装 Java 或 S.S.E.。支持 PeaZip（`.pea`）后台独立桌面解密，并自动复用密码库候选。
 - **多引擎自动调度**：自动检测本机已安装的 **WinRAR / UnRAR**、**7-Zip**、**Bandizip**（含便携版、常见安装目录、注册表与 `PATH`），单引擎失败自动切换备用引擎，取消时可靠清理整个进程树。
 - **安全与稳健**：
   - 所有压缩包与加密容器先在独立暂存目录解压，发布前全树拦截符号链接、Windows Junction 及路径越界（防 Zip-Slip）。
@@ -22,10 +22,14 @@
 
 ### 外部运行依赖说明
 - **常规压缩包（ZIP / RAR / 7z）**：本机安装 WinRAR、7-Zip 或 Bandizip 任意一种即可（也可将便携版 `exe` 放到程序同目录）。
-- **`.enc` 加密文件**：需要 Java 11 或更高版本（随程序已附带 `sse/ssefenc.jar`）。
+- **S.S.E. v4 AES-256（`.enc`）**：Windows 发布版可直接解密。较旧的格式或使用其他算法的文件可继续使用 [v3.5.15 与 Java](https://github.com/jigongke/MultiExtract/releases/tag/v3.5.15)。
 - **`.pea` 加密文件**：需要安装 PeaZip（`pea.exe`）。
 
 ## 从源码运行
+
+直接运行源码时，现有 S.S.E. Java 后端仍可用，需要 Java 11 或以上版本。本仓库的 Windows 构建会编译新的 v4 AES-256 后端。
+
+Windows 打包会从 NuGet 获取并校验固定版本的 Bouncy Castle。离线构建时可通过 `MULTIEXTRACT_BOUNCYCASTLE_PACKAGE` 指定已下载的同版本 `.nupkg` 文件。
 
 需要 Python 3.12+（带 Tcl/Tk）。
 

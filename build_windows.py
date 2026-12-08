@@ -1,20 +1,25 @@
 """Build the Windows release with: python build_windows.py [--onefile]"""
 
 import argparse
+import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.request import urlopen
 
 from PyInstaller.utils.win32 import versioninfo
 
 
 ROOT = Path(__file__).resolve().parent
 NAME = '破壳解压'
-VERSION = '3.5.15'
+VERSION = '3.5.16'
 PRODUCT = f'{NAME}v{VERSION}'
+BOUNCY_CASTLE_VERSION = '2.7.0'
+BOUNCY_CASTLE_SHA256 = 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241'
 
 
 def prepare_tk(env, work):
@@ -27,6 +32,36 @@ def prepare_tk(env, work):
             with zipfile.ZipFile(archive) as package:
                 package.extractall(work)
             env[variable] = str(work / directory)
+
+
+def prepare_sse(work):
+    package_path = os.environ.get('MULTIEXTRACT_BOUNCYCASTLE_PACKAGE')
+    if package_path:
+        package_file = Path(package_path)
+    else:
+        name = f'bouncycastle.cryptography.{BOUNCY_CASTLE_VERSION}.nupkg'
+        url = ('https://api.nuget.org/v3-flatcontainer/bouncycastle.cryptography/'
+               f'{BOUNCY_CASTLE_VERSION}/{name}')
+        package_file = work / name
+        with urlopen(url, timeout=60) as download, package_file.open('wb') as target:
+            shutil.copyfileobj(download, target)
+    with package_file.open('rb') as package_data:
+        if hashlib.file_digest(package_data, 'sha256').hexdigest() != BOUNCY_CASTLE_SHA256:
+            raise ValueError('Bouncy Castle package SHA-256 does not match the pinned version')
+
+    bundle = work / 'sse-native'
+    bundle.mkdir()
+    library = bundle / 'BouncyCastle.Cryptography.dll'
+    with zipfile.ZipFile(package_file) as package:
+        library.write_bytes(package.read(f'lib/net461/{library.name}'))
+        (bundle / 'BouncyCastle-LICENSE.md').write_bytes(package.read('LICENSE.md'))
+
+    compiler = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    subprocess.run([
+        str(compiler), '/nologo', '/target:exe', '/platform:x64', '/optimize+',
+        f'/reference:{library}', f'/out:{bundle / "SseV4.exe"}', str(ROOT / 'sse/native/SseV4.cs'),
+    ], check=True)
+    return bundle
 
 
 def write_version(path):
@@ -61,6 +96,7 @@ def main():
         work = Path(temp)
         env = dict(os.environ, PYINSTALLER_CONFIG_DIR=str(work / 'cache'))
         prepare_tk(env, work)
+        native_sse = prepare_sse(work)
         version_file = work / 'version.txt'
         write_version(version_file)
         subprocess.run([
@@ -70,7 +106,7 @@ def main():
             '--exclude-module', 'numpy', '--icon', str(ROOT / 'assets' / 'app.ico'),
             '--version-file', str(version_file),
             '--add-data', f'{ROOT / "assets"}{os.pathsep}assets',
-            '--add-data', f'{ROOT / "sse"}{os.pathsep}sse',
+            '--add-data', f'{native_sse}{os.pathsep}sse/native',
             str(ROOT / 'multiextract.py'),
         ], cwd=ROOT, env=env, check=True)
 
