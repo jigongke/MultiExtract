@@ -14,6 +14,10 @@ from tempfile import TemporaryDirectory
 
 DECRYPTION_LABELS = {"enc": "S.S.E. (.enc)", "pea": "PeaZip (.pea)"}
 SSE_MAGIC = b"SSEFE"
+SSE_ALGORITHMS = (
+    "AES-256", "RC6-256", "Serpent-256", "Blowfish-256", "Twofish-256",
+    "GOST28147-256", "Blowfish-448", "Threefish-1024", "SHACAL-2-512", "Paranoia C4",
+)
 SSE_ASSETS = Path(__file__).resolve().parent / "sse"
 SSE_PASSWORD_ENV = "_MULTIEXTRACT_SSE_PASSPHRASE"
 _windows_reserved = getattr(ntpath, "isreserved", lambda name: PureWindowsPath(name).is_reserved())
@@ -74,7 +78,7 @@ def _pea_executable():
 
 
 def _sse_command(source):
-    helper = SSE_ASSETS / "native" / "SseV4.exe"
+    helper = SSE_ASSETS / "native" / "SseDecrypt.exe"
     jar = SSE_ASSETS / "ssefenc.jar"
     if os.name == "nt" and helper.is_file():
         try:
@@ -82,10 +86,15 @@ def _sse_command(source):
                 header = stream.read(7)
         except OSError as exc:
             raise DecryptionError("failed", "无法读取 .enc 文件头") from exc
-        if header == SSE_MAGIC + b"\x04\x00":
+        if len(header) < 7 or not header.startswith(SSE_MAGIC):
+            raise DecryptionError("unsupported", ".enc 文件头不完整或不是 S.S.E. 格式")
+        version, algorithm = header[5], header[6]
+        if version in (3, 4) and algorithm < len(SSE_ALGORITHMS):
             return [str(helper)], True
         if not jar.is_file():
-            raise DecryptionError("unsupported", "此 Windows 版支持 S.S.E. v4 AES-256；旧格式或其他算法可使用 v3.5.15")
+            name = SSE_ALGORITHMS[algorithm] if algorithm < len(SSE_ALGORITHMS) else "未知算法"
+            raise DecryptionError("unsupported", f"检测到 S.S.E. v{version}，{name}（算法 0x{algorithm:02X}）；"
+                                                 "无 Java 解密暂不支持该组合，可试用 v3.5.15")
 
     if jar.is_file():
         java = _java_executable()

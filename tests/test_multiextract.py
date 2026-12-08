@@ -357,7 +357,7 @@ class SseTests(WorkspaceTest):
     @unittest.skipUnless(os.name == 'nt', 'bundled S.S.E. backend is Windows-specific')
     def test_bundled_v4_decryptor_does_not_look_up_java(self):
         assets = self.directory / 'sse'
-        helper = assets / 'native' / 'SseV4.exe'
+        helper = assets / 'native' / 'SseDecrypt.exe'
         helper.parent.mkdir(parents=True)
         helper.touch()
         source = self.file('video.mp4', b'SSEFE\x04\x00\x11')
@@ -385,15 +385,16 @@ class SseTests(WorkspaceTest):
     @unittest.skipUnless(os.name == 'nt', 'bundled S.S.E. backend is Windows-specific')
     def test_bundled_v4_decryptor_reports_unsupported_variant(self):
         assets = self.directory / 'sse'
-        helper = assets / 'native' / 'SseV4.exe'
+        helper = assets / 'native' / 'SseDecrypt.exe'
         helper.parent.mkdir(parents=True)
         helper.touch()
-        source = self.file('older.enc', b'SSEFE\x03\x00\x11')
+        source = self.file('older.enc', b'SSEFE\x02\x06\x11')
         with (patch.object(encrypted_archives, 'SSE_ASSETS', assets),
               patch.object(encrypted_archives, '_java_executable') as java,
               self.assertRaises(DecryptionError) as error):
             encrypted_archives._sse_command(source)
         self.assertEqual(error.exception.kind, 'unsupported')
+        self.assertIn('v2，Blowfish-448（算法 0x06）', str(error.exception))
         java.assert_not_called()
 
     def test_authenticated_zip_supports_windows_safe_paths_only(self):

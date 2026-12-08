@@ -65,7 +65,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.16"
+APP_VERSION = "3.5.17"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -88,6 +88,7 @@ class ErrorCode:
     FILE_NOT_FOUND        = 'ERR_FILE_NOT_FOUND'
     FILE_FORMAT_UNKNOWN   = 'ERR_FILE_FORMAT_UNKNOWN'
     DECRYPTION_FAILED     = 'ERR_DECRYPTION_FAILED'
+    SSE_UNSUPPORTED       = 'ERR_SSE_UNSUPPORTED'
     PEA_NOT_FOUND         = 'ERR_PEA_NOT_FOUND'
     FILE_LOCKED           = 'ERR_FILE_LOCKED'
     PERMISSION_DENIED     = 'ERR_PERMISSION_DENIED'
@@ -106,6 +107,7 @@ class ErrorCode:
         FILE_NOT_FOUND:       '文件不存在',
         FILE_FORMAT_UNKNOWN:  '不是受支持的压缩格式',
         DECRYPTION_FAILED:    '解密失败',
+        SSE_UNSUPPORTED:      '不支持这类 .enc 文件',
         PEA_NOT_FOUND:        '未找到 PeaZip',
         FILE_LOCKED:          '文件被占用（可能被其他程序打开）',
         PERMISSION_DENIED:    '权限不足',
@@ -5148,6 +5150,7 @@ class MainApp:
                     'timeout': ErrorCode.EXTRACT_TIMEOUT,
                     'password_required': ErrorCode.PASSWORD_ENCRYPTED,
                     'pea_missing': ErrorCode.PEA_NOT_FOUND,
+                    'unsupported': ErrorCode.SSE_UNSUPPORTED,
                     'start': ErrorCode.PROCESS_START_FAILED,
                 }.get(exc.kind, ErrorCode.DECRYPTION_FAILED)
                 raise AppError(code, str(exc)) from None

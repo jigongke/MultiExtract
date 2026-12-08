@@ -10,7 +10,7 @@ using Org.BouncyCastle.Crypto.Modes;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Utilities;
 
-internal static class SseV4
+internal static class SseDecrypt
 {
     private const int HeaderSize = 8;
     private const int SaltSize = 32;
@@ -18,6 +18,8 @@ internal static class SseV4
     private const int TagSize = 32;
     private const int RecoveryTrailerSize = 88;
     private const string PasswordVariable = "_MULTIEXTRACT_SSE_PASSPHRASE";
+    private static readonly int[] KeySizes = { 32, 32, 32, 32, 32, 32, 56, 128, 64 };
+    private static readonly int[] C4 = { 7, 2, 0, 8 };
 
     public static int Main(string[] args)
     {
@@ -30,7 +32,15 @@ internal static class SseV4
         {
             using (var input = new FileStream(args[0], FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                return Decrypt(input, args[1], password);
+                int result = Decrypt(input, args[1], password, true);
+                // Desktop SSE also processes a paired low surrogate on its own.
+                // The web implementation processes the pair only once.
+                if (result == 3 && HasSupplementaryCharacter(password))
+                {
+                    input.Position = 0;
+                    return Decrypt(input, args[1], password, false);
+                }
+                return result;
             }
         }
         catch (IOException error)
@@ -40,47 +50,76 @@ internal static class SseV4
         }
     }
 
-    private static int Decrypt(Stream input, string outputPath, string password)
+    private static int Decrypt(Stream input, string outputPath, string password, bool desktopEncoding)
     {
         if (input.Length < HeaderSize + SaltSize + CheckSize + TagSize + 22) return 4;
         byte[] header = Read(input, HeaderSize);
-        if (Encoding.ASCII.GetString(header, 0, 5) != "SSEFE" || header[5] != 4 || header[6] != 0)
+        if (Encoding.ASCII.GetString(header, 0, 5) != "SSEFE" || (header[5] != 3 && header[5] != 4) || header[6] > 9)
             return 4;
+        bool legacyMac = header[5] == 3;
+        int[] algorithms = header[6] == 9 ? C4 : new[] { (int)header[6] };
+        var engines = new IBlockCipher[algorithms.Length];
+        int keySize = 0, nonceSize = 0, largestBlock = CheckSize;
+        for (int i = 0; i < engines.Length; i++)
+        {
+            engines[i] = CreateEngine(algorithms[i]);
+            int block = engines[i].GetBlockSize();
+            keySize += KeySizes[algorithms[i]];
+            nonceSize += block;
+            largestBlock = Math.Max(largestBlock, block);
+        }
 
         var iterations = 10 << (header[7] & 15);
         var memory = 10240 << (header[7] >> 4);
         if (iterations > 2048 || memory > 262144) return 4;
 
         byte[] salt = Read(input, SaltSize);
-        byte[] passwordBytes = EncodePassword(password);
+        byte[] passwordBytes = EncodePassword(password, desktopEncoding);
         byte[] initial = Derive(new SkeinDigest(1024, 1024), passwordBytes, "memorySalt", "memoryInfo", 256);
         byte[] stretched = new byte[256];
         var argon = new Argon2BytesGenerator();
         argon.Init(new Argon2Parameters.Builder(Argon2Parameters.Argon2id)
             .WithSalt(salt).WithIterations(iterations).WithMemoryAsKB(memory).WithParallelism(4).Build());
         argon.GenerateBytes(initial, stretched);
-        byte[] aesKey = Derive(new Sha3Digest(512), stretched, "encKeySalt", "encKeyInfo", 32);
-        byte[] macKey = Derive(new Sha3Digest(512), stretched, "authKeySalt", "authKeyInfo", 32);
-        byte[] nonce = Derive(new Sha3Digest(512), stretched, "nonceSalt", "nonceInfo", 16);
+        byte[] cipherKey = Derive(new Sha3Digest(512), stretched, "encKeySalt", "encKeyInfo", keySize);
+        byte[] macKey = Derive(new Sha3Digest(512), stretched, "authKeySalt", "authKeyInfo", legacyMac ? 64 : 32);
+        byte[] nonce = Derive(new Sha3Digest(512), stretched, "nonceSalt", "nonceInfo", nonceSize);
 
         Array.Clear(passwordBytes, 0, passwordBytes.Length);
         Array.Clear(initial, 0, initial.Length);
         Array.Clear(stretched, 0, stretched.Length);
-        var cipher = new SicBlockCipher(new AesEngine());
-        cipher.Init(false, new ParametersWithIV(new KeyParameter(aesKey), nonce));
-        Array.Clear(aesKey, 0, aesKey.Length);
+        var ciphers = new SicBlockCipher[engines.Length];
+        int keyOffset = 0, nonceOffset = 0;
+        for (int i = 0; i < ciphers.Length; i++)
+        {
+            int keyPart = KeySizes[algorithms[i]], noncePart = engines[i].GetBlockSize();
+            ciphers[i] = new SicBlockCipher(engines[i]);
+            ciphers[i].Init(false, new ParametersWithIV(new KeyParameter(cipherKey, keyOffset, keyPart),
+                                                       nonce, nonceOffset, noncePart));
+            keyOffset += keyPart;
+            nonceOffset += noncePart;
+        }
+        Array.Clear(cipherKey, 0, cipherKey.Length);
 
         byte[] prefix = Read(input, CheckSize);
-        byte[] decodedPrefix = new byte[CheckSize];
-        cipher.ProcessBlock(prefix, 0, decodedPrefix, 0);
-        cipher.ProcessBlock(prefix, 16, decodedPrefix, 16);
-        foreach (byte value in decodedPrefix)
+        byte[] decodedPrefix = new byte[largestBlock];
+        Buffer.BlockCopy(prefix, 0, decodedPrefix, 0, prefix.Length);
+        Transform(ciphers, decodedPrefix, CheckSize);
+        for (int i = 0; i < CheckSize; i++)
         {
+            byte value = decodedPrefix[i];
             if ((value < 'a' || value > 'z') && (value < '0' || value > '9')) return 3;
         }
 
-        var mac = new Blake3Digest();
-        mac.Init(Blake3Parameters.Key(macKey));
+        IDigest mac;
+        if (legacyMac)
+            mac = new Blake2bDigest(macKey, TagSize, null, null);
+        else
+        {
+            var blake3 = new Blake3Digest();
+            blake3.Init(Blake3Parameters.Key(macKey));
+            mac = blake3;
+        }
         Array.Clear(macKey, 0, macKey.Length);
         foreach (byte[] part in new[] { nonce, header, salt, prefix })
             mac.BlockUpdate(part, 0, part.Length);
@@ -100,23 +139,52 @@ internal static class SseV4
         if (!Arrays.FixedTimeEquals(computed, Read(input, TagSize))) return 6;
 
         // An optional plain recovery container participates in the MAC, not the CTR stream.
-        archiveEnd = PayloadEnd(input, archiveStart, archiveEnd);
+        if (!legacyMac) archiveEnd = PayloadEnd(input, archiveStart, archiveEnd);
         if (archiveEnd < 0) return 6;
 
-        input.Position = archiveStart;
-        var plaintext = new byte[ciphertext.Length];
+        foreach (var cipher in ciphers) cipher.Reset();
+        input.Position = archiveStart - CheckSize;
+        int skip = CheckSize;
         using (var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             while (input.Position < archiveEnd)
             {
                 int count = (int)Math.Min(ciphertext.Length, archiveEnd - input.Position);
                 Fill(input, ciphertext, count);
-                for (int offset = 0; offset < count; offset += 16)
-                    cipher.ProcessBlock(ciphertext, offset, plaintext, offset);
-                output.Write(plaintext, 0, count);
+                Transform(ciphers, ciphertext, count);
+                output.Write(ciphertext, skip, count - skip);
+                skip = 0;
             }
         }
         return 0;
+    }
+
+    private static IBlockCipher CreateEngine(int algorithm)
+    {
+        switch (algorithm)
+        {
+            case 0: return new AesEngine();
+            case 1: return new RC6Engine();
+            // The SSE Serpent code uses the Tnepres byte ordering.
+            case 2: return new TnepresEngine();
+            case 3:
+            case 6: return new BlowfishEngine();
+            case 4: return new TwofishEngine();
+            case 5: return new Gost28147Engine();
+            case 7: return new ThreefishEngine(1024);
+            case 8: return new Shacal2CtrEngine();
+            default: throw new ArgumentOutOfRangeException("algorithm");
+        }
+    }
+
+    private static void Transform(SicBlockCipher[] ciphers, byte[] data, int count)
+    {
+        foreach (var cipher in ciphers)
+        {
+            int blockSize = cipher.GetBlockSize();
+            for (int offset = 0; offset < count; offset += blockSize)
+                cipher.ProcessBlock(data, offset, data, offset);
+        }
     }
 
     private static long PayloadEnd(Stream input, long archiveStart, long macStart)
@@ -145,13 +213,24 @@ internal static class SseV4
         return result;
     }
 
-    private static byte[] EncodePassword(string password)
+    private static bool HasSupplementaryCharacter(string password)
+    {
+        for (int i = 0; i < password.Length - 1; i++)
+            if (Char.IsSurrogatePair(password, i)) return true;
+        return false;
+    }
+
+    private static byte[] EncodePassword(string password, bool desktopEncoding)
     {
         var encoded = new StringBuilder();
         for (int i = 0; i < password.Length; i++)
         {
-            int value = Char.ConvertToUtf32(password, i);
-            if (value > 0xffff) i++;
+            int value = password[i];
+            if (Char.IsSurrogatePair(password, i))
+            {
+                value = Char.ConvertToUtf32(password, i);
+                if (!desktopEncoding) i++;
+            }
             if (value >= 32 && value <= 126) encoded.Append((char)value);
             else encoded.Append(value.ToString(CultureInfo.InvariantCulture));
         }

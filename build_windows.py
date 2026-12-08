@@ -16,7 +16,7 @@ from PyInstaller.utils.win32 import versioninfo
 
 ROOT = Path(__file__).resolve().parent
 NAME = '破壳解压'
-VERSION = '3.5.16'
+VERSION = '3.5.17'
 PRODUCT = f'{NAME}v{VERSION}'
 BOUNCY_CASTLE_VERSION = '2.7.0'
 BOUNCY_CASTLE_SHA256 = 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241'
@@ -59,7 +59,8 @@ def prepare_sse(work):
     compiler = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     subprocess.run([
         str(compiler), '/nologo', '/target:exe', '/platform:x64', '/optimize+',
-        f'/reference:{library}', f'/out:{bundle / "SseV4.exe"}', str(ROOT / 'sse/native/SseV4.cs'),
+        f'/reference:{library}', f'/out:{bundle / "SseDecrypt.exe"}',
+        str(ROOT / 'sse/native/SseDecrypt.cs'), str(ROOT / 'sse/native/Shacal2CtrEngine.cs'),
     ], check=True)
     return bundle
 
