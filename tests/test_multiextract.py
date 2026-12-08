@@ -449,18 +449,70 @@ class PasswordAndHistoryTests(WorkspaceTest):
         for fmt, failure in (('enc', 'password_wrong'), ('pea', 'failed')):
             with self.subTest(fmt=fmt):
                 app = self.app()
-                app.passwords = Mock()
-                app.passwords.candidates_for.return_value = ['typed', None, 'history']
+                app.passwords = PasswordKeeper.__new__(PasswordKeeper)
+                app.passwords.choices = Mock(return_value=['recent', 'typed', 'history', 'unused'])
+                app.passwords.record_success = Mock()
                 app._update_file_progress = Mock()
                 source = self.file(f'sample.{fmt}')
                 with patch.object(mx, 'decrypt_container', side_effect=[
-                    DecryptionError(failure, 'rejected'), ['output.txt'],
+                    DecryptionError(failure, 'rejected'), DecryptionError(failure, 'rejected'), ['output.txt'],
                 ]) as decrypt:
                     files, destination = app._decrypt_layer(source, self.directory, 'typed', 1, fmt)
-                self.assertEqual([call.args[3] for call in decrypt.call_args_list], ['typed', 'history'])
+                self.assertEqual([call.args[3] for call in decrypt.call_args_list], ['typed', 'recent', 'history'])
                 self.assertEqual(files, ['output.txt'])
                 self.assertEqual(Path(destination).parent, self.directory)
                 app.passwords.record_success.assert_called_once_with('history')
+                self.assertEqual(sum('按顺序尝试密码库' in args[0] for args, _ in app._log.call_args_list), 1)
+
+    def test_missing_peazip_is_reported_even_without_password(self):
+        app = self.app()
+        app.passwords = Mock()
+        app.passwords.candidates_for.return_value = [None]
+        app._update_progress = Mock()
+        app._update_file_progress = Mock()
+        app._cleanup_layers = Mock()
+        app.settings = Mock()
+        app._save_disk_log = Mock(return_value=None)
+        app.done_ev = threading.Event()
+        source = self.file('sample.pea', b'\xea\x01' + b'\0' * 10 + b'POD\0')
+        with patch('encrypted_archives._pea_executable', return_value=None):
+            app._work(source, self.directory, 1, {}, {})
+        self.assertEqual(app.result['error_code'], mx.ErrorCode.PEA_NOT_FOUND)
+        self.assertNotIn('password_layer', app.result)
+
+    def test_peazip_download_prompt_opens_official_page_only_on_confirmation(self):
+        app = self.app()
+        app.root = Mock()
+        with (patch.object(mx.messagebox, 'askyesno', side_effect=[False, True]) as prompt,
+              patch.object(mx.webbrowser, 'open', return_value=True) as browser):
+            app._prompt_peazip_download()
+            browser.assert_not_called()
+            app._prompt_peazip_download()
+            browser.assert_called_once_with(mx.PEAZIP_DOWNLOAD_URL)
+        self.assertIn(mx.PEAZIP_DOWNLOAD_URL, prompt.call_args.args[1])
+        self.assertEqual(prompt.call_args.kwargs['parent'], app.root)
+
+    def test_missing_peazip_replaces_generic_error_dialog_in_both_layouts(self):
+        for workspace in (None, Mock()):
+            with self.subTest(workbench=workspace is not None):
+                app = self.app()
+                app.workspace = workspace
+                app._active_source = None
+                app._refresh_password_count = Mock()
+                app.go_btn = Mock()
+                app.cancel_btn = Mock()
+                app.progress_label = Mock()
+                app._show_task_result = Mock()
+                app._maybe_open_result = Mock()
+                app._prompt_peazip_download = Mock()
+                app.done_ev = threading.Event()
+                app.done_ev.set()
+                result = {'ok': 0, 'total': 1, 'error': 'missing', 'error_code': mx.ErrorCode.PEA_NOT_FOUND}
+                with patch.object(mx.messagebox, 'showerror') as show_error:
+                    app._finish(result)
+                show_error.assert_not_called()
+                app._prompt_peazip_download.assert_called_once_with()
+                self.assertFalse(app.done_ev.is_set())
 
     def test_encrypted_container_requires_nonempty_candidate(self):
         app = self.app()

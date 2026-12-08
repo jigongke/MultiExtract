@@ -30,6 +30,7 @@ v3.2（历史）：
 """
 
 import sys, os, time, json, math, zipfile, base64, shutil, subprocess, queue, threading, traceback, logging, re, tempfile
+import webbrowser
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 from datetime import datetime
@@ -70,6 +71,7 @@ LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
 ARCHIVE_EXTS = ('.zip', '.rar', '.7z')
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+PEAZIP_DOWNLOAD_URL = 'https://peazip.github.io/peazip-64bit.html' if os.name == 'nt' else 'https://peazip.github.io/'
 
 # ============================================================
 #  一、错误码体系（来自 v2.9）
@@ -86,6 +88,7 @@ class ErrorCode:
     FILE_NOT_FOUND        = 'ERR_FILE_NOT_FOUND'
     FILE_FORMAT_UNKNOWN   = 'ERR_FILE_FORMAT_UNKNOWN'
     DECRYPTION_FAILED     = 'ERR_DECRYPTION_FAILED'
+    PEA_NOT_FOUND         = 'ERR_PEA_NOT_FOUND'
     FILE_LOCKED           = 'ERR_FILE_LOCKED'
     PERMISSION_DENIED     = 'ERR_PERMISSION_DENIED'
     MEMORY                = 'ERR_MEMORY'
@@ -103,6 +106,7 @@ class ErrorCode:
         FILE_NOT_FOUND:       '文件不存在',
         FILE_FORMAT_UNKNOWN:  '不是受支持的压缩格式',
         DECRYPTION_FAILED:    '解密失败',
+        PEA_NOT_FOUND:        '未找到 PeaZip',
         FILE_LOCKED:          '文件被占用（可能被其他程序打开）',
         PERMISSION_DENIED:    '权限不足',
         MEMORY:               '内存不足或数据异常',
@@ -4991,6 +4995,7 @@ class MainApp:
                         break
                     self._log(f'错误: {e}')
                     res['error'] = str(e)
+                    res['error_code'] = e.code
                     if e.code in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED):
                         res['password_layer'] = step_i
                     break
@@ -5007,6 +5012,7 @@ class MainApp:
                     res['open_dir'] = organized
         except AppError as e:
             res['error'] = str(e)
+            res['error_code'] = e.code
             self._log(f'致命错误: {e}')
         except Exception:
             res['error'] = '未分类异常'
@@ -5101,8 +5107,9 @@ class MainApp:
     def _decrypt_layer(self, filepath, outdir, password, step, fmt):
         label = DECRYPTION_LABELS[fmt]
         candidates = [candidate for candidate in self.passwords.candidates_for(password) if candidate]
-        if not candidates:
+        if not candidates and fmt != 'pea':
             raise AppError(ErrorCode.PASSWORD_ENCRYPTED, f'请填写这一层的 {label} 解密密码')
+        attempts = candidates or [None]
 
         stem = Path(filepath).stem or 'file'
         if fmt == 'enc' and Path(stem).suffix.lower() == '.mp4':
@@ -5121,10 +5128,13 @@ class MainApp:
             except OSError:
                 self._copy_file_cancellable(source, staged)
 
-        for index, candidate in enumerate(candidates, 1):
+        for index, candidate in enumerate(attempts, 1):
             if self.cancel_event.is_set():
                 raise AppError(ErrorCode.CANCELLED)
-            self._log(f'  第{step}层 尝试解密密码 {index}/{len(candidates)} …')
+            if index == 2 and password:
+                self._log(f'  第{step}层 当前密码未能解密，正在按顺序尝试密码库中的其他密码。')
+            if candidate:
+                self._log(f'  第{step}层 尝试解密密码 {index}/{len(attempts)} …')
             try:
                 files = decrypt_container(fmt, filepath, dest, candidate, self.cancel_event, stage_input)
             except DecryptionError as exc:
@@ -5137,6 +5147,7 @@ class MainApp:
                     'cancelled': ErrorCode.CANCELLED,
                     'timeout': ErrorCode.EXTRACT_TIMEOUT,
                     'password_required': ErrorCode.PASSWORD_ENCRYPTED,
+                    'pea_missing': ErrorCode.PEA_NOT_FOUND,
                     'start': ErrorCode.PROCESS_START_FAILED,
                 }.get(exc.kind, ErrorCode.DECRYPTION_FAILED)
                 raise AppError(code, str(exc)) from None
@@ -5258,9 +5269,11 @@ class MainApp:
         )
 
         last_password_error = None
-        for p in self.passwords.candidates_for(pw):
+        for index, p in enumerate(self.passwords.candidates_for(pw), 1):
             if self.cancel_event.is_set():
                 raise AppError(ErrorCode.CANCELLED)
+            if index == 2 and pw:
+                self._log(f'  第{step}层 当前密码未能解压，正在按顺序尝试密码库中的其他密码。')
             shown = ('*' * len(p)) if p else '(无密码)'
             self._log(f'  第{step}层 尝试密码 {shown} ...')
             monitor.reset_engine_percent()
@@ -5319,6 +5332,7 @@ class MainApp:
         if self._active_source:
             self.task_history.finish(self._active_source, res)
         self._show_task_result(res)
+        pea_missing = res.get('error_code') == ErrorCode.PEA_NOT_FOUND
         if self.workspace is not None:
             self.workspace.update_history()
             self.workspace.update_actions()
@@ -5331,8 +5345,9 @@ class MainApp:
             self.progress_label.set('已取消')
             messagebox.showinfo('取消', f'任务已取消（已完成 {res["ok"]}/{res["total"]} 层）。')
         elif res['error']:
-            self.progress_label.set('出错')
-            messagebox.showerror('错误', res['error'])
+            if not pea_missing:
+                self.progress_label.set('出错')
+                messagebox.showerror('错误', res['error'])
         else:
             ok = res['ok']
             n = res['total']
@@ -5345,6 +5360,25 @@ class MainApp:
         self._maybe_open_result(res)
         self.result = None
         self.done_ev.clear()
+        if pea_missing:
+            self.progress_label.set('需要安装 PeaZip')
+            self._prompt_peazip_download()
+
+    def _prompt_peazip_download(self):
+        if not messagebox.askyesno(
+            '需要安装 PeaZip',
+            f'解压 .pea 文件需要 PeaZip。安装后请重新点击解压。\n\n'
+            f'是否打开官方下载页？\n{PEAZIP_DOWNLOAD_URL}',
+            parent=self.root, default=messagebox.NO,
+        ):
+            return
+        try:
+            if webbrowser.open(PEAZIP_DOWNLOAD_URL):
+                return
+        except (OSError, webbrowser.Error):
+            pass
+        messagebox.showinfo(
+            'PeaZip 官方下载', f'请在浏览器中打开：\n{PEAZIP_DOWNLOAD_URL}', parent=self.root)
 
     def _maybe_open_result(self, res):
         path = res.get('open_dir')

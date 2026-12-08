@@ -116,7 +116,9 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
     else:
         pea = _pea_executable()
         if not pea:
-            raise DecryptionError("missing", "未检测到 PeaZip 的 pea.exe，请安装 PeaZip 后重试")
+            raise DecryptionError("pea_missing", "未检测到 PeaZip 的解密组件，请安装 PeaZip 后重试")
+        if not password:
+            raise DecryptionError("password_required", "请填写这一层的 .pea 解密密码")
         invoke = [pea, "UNPEA"]
 
     with TemporaryDirectory(prefix=".decrypt-", dir=destination.parent) as tmp:
