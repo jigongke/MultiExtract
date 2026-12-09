@@ -38,11 +38,12 @@ class WorkspaceTest(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def app(self):
-        app = mx.MainApp.__new__(mx.MainApp)
-        app.cancel_event = threading.Event()
-        app._log = Mock()
-        return app
+    def extraction(self, source='sample.zip'):
+        task = mx.ExtractionTask(str(source), str(self.directory), 1, {}, {},
+                                 engine=Mock(), passwords=Mock(), ratio_hint=3.0, keep_final=False,
+                                 organize=True, final_outdir='', delete_final_jpg=False, auto_open=False)
+        task._log = Mock()
+        return task
 
 
 class ArchiveDetectionTests(WorkspaceTest):
@@ -65,7 +66,7 @@ class ArchiveDetectionTests(WorkspaceTest):
                 self.assertEqual(mx.is_multipart_continuation(name), name in continued)
 
     def test_next_layer_ignores_continuation_even_if_it_has_an_archive_header(self):
-        app = self.app()
+        app = self.extraction()
         continuations = [self.file(name, b'PK\x03\x04') for name in (
             'a.part2.rar', 'a.zip.002', 'a.r00', 'a.z01', 'a.c00')]
         self.assertIsNone(app._find_next_layer(continuations))
@@ -74,7 +75,7 @@ class ArchiveDetectionTests(WorkspaceTest):
             self.assertEqual(app._find_next_layer([*continuations, archive]), archive)
 
     def test_first_volume_reaches_engine_at_original_path(self):
-        app = self.app()
+        app = self.extraction()
         for name, fmt in (('a.7z.001', '7z'), ('a.zip.001', 'zip'), ('a.part01.rar', 'rar')):
             first = self.file(name)
             second = self.file(name.replace('001', '002').replace('01.rar', '02.rar'))
@@ -90,7 +91,7 @@ class ArchiveDetectionTests(WorkspaceTest):
                 self.assertEqual(files, ['sample'])
 
     def test_incompatible_forced_format_uses_temporary_copy(self):
-        app = self.app()
+        app = self.extraction()
         source = self.file('a.7z.001')
         seen = []
 
@@ -127,7 +128,7 @@ class ArchiveDetectionTests(WorkspaceTest):
         self.assertEqual(mx.deep_scan(archive, cancel_event=cancelled), [])
 
     def test_next_layer_scan_is_reused_when_trying_three_offsets(self):
-        app = self.app()
+        app = self.extraction()
         header = b'PK\x03\x04\x14\x00'
         source = self.file('stream.bin', bytes(1024 * 1024) + b''.join(
             header + bytes([marker]) for marker in range(4)))
@@ -170,7 +171,7 @@ class ArchiveDetectionTests(WorkspaceTest):
         with (patch.object(mx.os, 'link', side_effect=error),
               patch.object(mx, 'open', side_effect=error, create=True),
               self.assertRaises(mx.AppError) as stage):
-            with self.app()._prepare_archive(source, 'zip', self.directory, 'locked'):
+            with self.extraction()._prepare_archive(source, 'zip', self.directory, 'locked'):
                 self.fail('staging should fail')
         self.assertEqual(stage.exception.code, mx.ErrorCode.FILE_LOCKED)
         self.assertFalse(list(self.directory.glob('.识别-*')))
@@ -515,7 +516,7 @@ class PasswordAndHistoryTests(WorkspaceTest):
     def test_encrypted_containers_try_typed_then_history_and_record_used_password(self):
         for fmt, failure in (('enc', 'password_wrong'), ('pea', 'failed')):
             with self.subTest(fmt=fmt):
-                app = self.app()
+                app = self.extraction()
                 app.passwords = PasswordKeeper.__new__(PasswordKeeper)
                 app.passwords.choices = Mock(return_value=['recent', 'typed', 'history', 'unused'])
                 app.passwords.record_success = Mock()
@@ -532,23 +533,17 @@ class PasswordAndHistoryTests(WorkspaceTest):
                 self.assertEqual(sum('按顺序尝试密码库' in args[0] for args, _ in app._log.call_args_list), 1)
 
     def test_missing_peazip_is_reported_even_without_password(self):
-        app = self.app()
-        app.passwords = Mock()
-        app.passwords.candidates_for.return_value = [None]
-        app._update_progress = Mock()
-        app._update_file_progress = Mock()
-        app._cleanup_layers = Mock()
-        app.settings = Mock()
-        app._save_disk_log = Mock(return_value=None)
-        app.done_ev = threading.Event()
         source = self.file('sample.pea', b'\xea\x01' + b'\0' * 10 + b'POD\0')
+        app = self.extraction(source)
+        app.passwords.candidates_for.return_value = [None]
+        app._save_disk_log = Mock(return_value=None)
         with patch('encrypted_archives._pea_executable', return_value=None):
-            app._work(source, self.directory, 1, {}, {})
+            app._work()
         self.assertEqual(app.result['error_code'], mx.ErrorCode.PEA_NOT_FOUND)
         self.assertNotIn('password_layer', app.result)
 
     def test_peazip_download_prompt_opens_official_page_only_on_confirmation(self):
-        app = self.app()
+        app = mx.MainApp.__new__(mx.MainApp)
         app.root = Mock()
         with (patch.object(mx.messagebox, 'askyesno', side_effect=[False, True]) as prompt,
               patch.object(mx.webbrowser, 'open', return_value=True) as browser):
@@ -559,30 +554,8 @@ class PasswordAndHistoryTests(WorkspaceTest):
         self.assertIn(mx.PEAZIP_DOWNLOAD_URL, prompt.call_args.args[1])
         self.assertEqual(prompt.call_args.kwargs['parent'], app.root)
 
-    def test_missing_peazip_replaces_generic_error_dialog_in_both_layouts(self):
-        for workspace in (None, Mock()):
-            with self.subTest(workbench=workspace is not None):
-                app = self.app()
-                app.workspace = workspace
-                app._active_source = None
-                app._refresh_password_count = Mock()
-                app.go_btn = Mock()
-                app.cancel_btn = Mock()
-                app.progress_label = Mock()
-                app._show_task_result = Mock()
-                app._maybe_open_result = Mock()
-                app._prompt_peazip_download = Mock()
-                app.done_ev = threading.Event()
-                app.done_ev.set()
-                result = {'ok': 0, 'total': 1, 'error': 'missing', 'error_code': mx.ErrorCode.PEA_NOT_FOUND}
-                with patch.object(mx.messagebox, 'showerror') as show_error:
-                    app._finish(result)
-                show_error.assert_not_called()
-                app._prompt_peazip_download.assert_called_once_with()
-                self.assertFalse(app.done_ev.is_set())
-
     def test_encrypted_container_requires_nonempty_candidate(self):
-        app = self.app()
+        app = self.extraction()
         app.passwords = Mock()
         app.passwords.candidates_for.return_value = [None, '']
         with patch.object(mx, 'decrypt_container') as decrypt, self.assertRaises(mx.AppError) as error:
@@ -637,11 +610,7 @@ class FinalOutputTests(WorkspaceTest):
         super().setUp()
         self.src = self.directory / 'archive_解压1'
         self.src.mkdir()
-        self.application = self.app()
-        self.application.organize_var = Mock()
-        self.application.organize_var.get.return_value = True
-        self.application.final_out_var = Mock()
-        self.application.final_out_var.get.return_value = ''
+        self.application = self.extraction()
 
     def test_moves_subdirs_and_other_top_level_files_and_deletes_jpgs(self):
         media = self.src / 'media'
@@ -661,10 +630,9 @@ class FinalOutputTests(WorkspaceTest):
 
     def test_explicit_target_moves_files_without_subdirectories(self):
         custom = self.directory / 'custom'
-        self.application.final_out_var.get.return_value = str(custom)
         (self.src / 'cover.jpeg').touch()
         (self.src / 'readme.txt').touch()
-        self.assertEqual(Path(self.application._organize_final_output(self.src, self.directory)), custom)
+        self.assertEqual(Path(self.application._organize_final_output(self.src, self.directory, target=custom)), custom)
         self.assertEqual(sorted(file.name for file in custom.iterdir()), ['cover.jpeg', 'readme.txt'])
 
     def test_output_stays_in_place_unless_default_target_receives_a_subdirectory(self):
@@ -681,13 +649,12 @@ class FinalOutputTests(WorkspaceTest):
         linked = self.src / 'linked'
         linked.mkdir()
         custom = self.directory / 'custom'
-        self.application.final_out_var.get.return_value = str(custom)
         with patch.object(Path, 'is_junction', lambda path: path == linked, create=True):
-            self.application._organize_final_output(self.src, self.directory)
+            self.application._organize_final_output(self.src, self.directory, target=custom)
         self.assertTrue(linked.is_dir())
         self.assertFalse((custom / 'linked').exists())
-        self.application.final_out_var.get.return_value = str(self.src / 'child')
-        self.assertEqual(self.application._organize_final_output(self.src, self.directory), self.src)
+        self.assertEqual(self.application._organize_final_output(
+            self.src, self.directory, target=self.src / 'child'), self.src)
         self.assertFalse((self.src / 'child').exists())
 
 
@@ -962,14 +929,13 @@ class InterfaceAndPackagingTests(WorkspaceTest):
             menu.invoke(1)
             self.assertEqual(open_folder.call_args_list, [call(str(result_dir)), call(str(self.directory))])
             identify.return_value = rows['failed']
-            app.busy = True
-            app._active_source = paths['failed']
+            app._tasks[app._source_key(paths['failed'])] = self.extraction(paths['failed'])
             workspace.popup_history_menu(event)
             self.assertEqual(menu.entrycget(0, 'state'), 'disabled')
             self.assertEqual(menu.entrycget(1, 'state'), 'normal')
             self.assertEqual(menu.entrycget(3, 'state'), 'disabled')
             self.assertEqual(menu.entrycget(4, 'state'), 'disabled')
-            app.busy = False
+            app._tasks.clear()
 
         self.assertTrue(tree.bind('<Button-3>'))
         self.assertTrue(tree.bind('<Delete>'))
@@ -1046,11 +1012,16 @@ class InterfaceAndPackagingTests(WorkspaceTest):
             return next(w for w in container.winfo_children()
                         if isinstance(w, ttk.Checkbutton) and w.cget('text') == '完成后自动打开结果目录')
 
+        source = str(self.file('archive.zip'))
+
         def finish(outcome):
-            app.busy = True
-            app.done_ev.set()
-            app._finish(outcome)
-            self.assertFalse(app.done_ev.is_set())
+            app.task_history.begin(source)
+            task = self.extraction(source)
+            task.auto_open = app.auto_open_result_var.get()
+            task.result = outcome
+            app._tasks[app._source_key(source)] = task
+            app._collect_finished_tasks()
+            self.assertFalse(app.busy)
 
         self.assertFalse(mx.Settings(app.settings.path).get('auto_open_result'))
         with (patch.object(mx, 'open_folder') as open_folder,
@@ -1078,24 +1049,176 @@ class InterfaceAndPackagingTests(WorkspaceTest):
             finish(result)
             open_folder.assert_not_called()
 
-    def test_drop_loads_first_valid_file_and_logs_counts_and_folder_feedback(self):
-        root = self.tk_root()
-        app = self.app()
-        app.root, app.busy = root, False
-        app._load_file = Mock()
+    def test_drop_combines_files_and_folder_deduplicates_and_skips_continuations(self):
+        app = self.workbench()
         first = self.file('压 缩 包.zip')
         second = self.file('second.7z')
-        paths = (self.directory / 'missing', self.directory, first, second)
+        disguised = self.file('disguised.bin', b'Rar!\x1a\x07\x00')
+        volume = self.file('multipart.7z.001')
+        continuation = self.file('multipart.7z.002')
+        self.file('video.mp4')
+        self.file('readme.txt')
+        (self.directory / 'subfolder').mkdir()
+        (self.directory / 'subfolder/nested.zip').touch()
+        paths = (first, self.directory / 'missing', self.directory, second, continuation)
         data = ' '.join('{' + p.as_posix() + '}' for p in paths)
         app._on_drop(SimpleNamespace(data=data))
-        app._load_file.assert_called_once_with(first.as_posix())
-        self.assertIn(call('检测到 4 个拖入项，已载入首个文件：压 缩 包.zip'), app._log.call_args_list)
-        self.assertIn(call('暂不支持直接拖入文件夹，请拖入压缩包或加密文件'), app._log.call_args_list)
-        app._load_file.reset_mock()
-        app._log.reset_mock()
-        app._handle_dropped_paths([str(self.directory).encode('utf-8')])
-        app._load_file.assert_not_called()
-        app._log.assert_called_once_with('暂不支持直接拖入文件夹，请拖入压缩包或加密文件')
+        self.assertEqual(app.file_var.get(), str(first))
+        self.assertEqual(set(app._draft_sources), {str(p) for p in (first, second, disguised, volume)})
+        self.assertEqual(app.go_btn.cget('text'), '解压已选 4 个文件')
+        with patch.object(mx.filedialog, 'askdirectory', return_value=str(self.directory)):
+            app._browse_source_dir()
+        self.assertEqual(set(app._draft_sources), {str(p) for p in (first, second, disguised, volume)})
+
+    def test_parallel_tasks_can_move_first_result_and_cancel_second_independently(self):
+        app = self.workbench()
+        sources = []
+        for name in ('first', 'second', 'third', 'appended'):
+            folder = self.directory / name
+            folder.mkdir()
+            archive = folder / 'same.zip'
+            with zipfile.ZipFile(archive, 'w') as package:
+                package.writestr('result.txt', name)
+            sources.append(str(archive))
+        output = self.directory / 'output'
+        app.outdir_var.set(str(output))
+        final_output = self.directory / 'final'
+        app.final_out_var.set(str(final_output))
+        app.engine.found = {'7zip': 'test'}
+        started = {source: threading.Event() for source in sources}
+        finish = {source: threading.Event() for source in sources}
+
+        def extract(engine, source, directory, *, cancel_event, line_cb, **_options):
+            started[source].set()
+            line_cb(Path(source).parent.name)
+            deadline = time.monotonic() + 5
+            while not finish[source].wait(.01):
+                if cancel_event.is_set():
+                    raise mx.AppError(mx.ErrorCode.CANCELLED)
+                if time.monotonic() > deadline:
+                    raise AssertionError('worker was not released')
+            with zipfile.ZipFile(source) as package:
+                package.extractall(directory)
+            return [str(Path(directory) / 'result.txt')]
+
+        with patch.object(mx.EngineManager, 'extract', extract):
+            app._select_paths(sources[:3])
+            app.go_btn.invoke()
+            first, second, third = [app.task_for(source) for source in sources[:3]]
+            self.assertTrue(started[sources[0]].wait(2))
+            self.assertTrue(started[sources[1]].wait(2))
+            self.assertIsNone(third.thread)
+            self.assertIsNot(first.cancel_event, second.cancel_event)
+            self.assertIsNot(first.engine, second.engine)
+
+            app._select_paths(sources[3:])
+            self.assertEqual(str(app.go_btn.cget('state')), 'normal')
+            self.assertEqual(str(app.workspace.source_picker.cget('state')), 'normal')
+            app.go_btn.invoke()
+            appended = app.task_for(sources[3])
+            self.assertIsNone(appended.thread)
+
+            finish[sources[0]].set()
+            first.thread.join(2)
+            app._collect_finished_tasks()
+            self.assertTrue(started[sources[2]].wait(2))
+            self.assertTrue(second.thread.is_alive())
+            first_result = app.task_history.result(sources[0])
+            first_output = Path(first_result['open_dir'])
+            self.assertEqual(first_output.parent, final_output)
+            self.assertEqual((first_output / 'result.txt').read_text(), 'first')
+            moved = first_output.rename(self.directory / 'moved')
+            app._load_file(sources[0], from_history=True)
+            self.assertEqual(app.progress_label.get(), '完成 1/1 层')
+            self.assertIn('    first', app.txt.get('1.0', 'end'))
+            self.assertNotIn('    second', app.txt.get('1.0', 'end'))
+            self.assertIsNone(app._selected_output())
+            self.assertTrue(app.workspace.can_remove_history(sources[0]))
+
+            app._load_file(sources[1], from_history=True)
+            self.assertEqual(str(app.cancel_btn.cget('state')), 'normal')
+            app.toggle_layout_mode()
+            self.assertEqual(app.layout_mode, 'compact')
+            self.assertIn('same.zip', app._compact_tasks.get())
+            app.cancel_btn.invoke()
+            second.thread.join(2)
+            app._collect_finished_tasks()
+            self.assertTrue(started[sources[3]].wait(2))
+            self.assertTrue(app.task_history.result(sources[1])['cancelled'])
+            self.assertFalse(third.cancel_event.is_set())
+            self.assertFalse(appended.cancel_event.is_set())
+            for source, task in ((sources[2], third), (sources[3], appended)):
+                finish[source].set()
+                task.thread.join(2)
+            app._collect_finished_tasks()
+        self.assertFalse(app.busy)
+        results = [app.task_history.result(source) for source in sources]
+        self.assertEqual(len({result['log_path'] for result in results}), 4)
+        self.assertEqual((moved / 'result.txt').read_text(), 'first')
+        for result, content in zip(results[2:], ('third', 'appended')):
+            result_dir = Path(result['open_dir'])
+            self.assertEqual(result_dir.parent, final_output)
+            self.assertNotEqual(result_dir, first_output)
+            self.assertEqual((result_dir / 'result.txt').read_text(), content)
+        self.assertNotEqual(results[2]['open_dir'], results[3]['open_dir'])
+
+    def test_cancel_queued_task_on_close_without_starting_it(self):
+        app = self.workbench()
+        source = str(self.file('queued.zip'))
+        app.task_history.begin(source)
+        task = self.extraction(source)
+        app._tasks[app._source_key(source)] = task
+        app._on_close()
+        app.root.after_cancel(app._pump_job)
+        with patch.object(app, '_close_window') as close:
+            app._pump()
+        close.assert_called_once_with()
+        self.assertTrue(app.task_history.result(source)['cancelled'])
+        self.assertIsNone(task.thread)
+
+    def test_delete_saved_logs_leaves_running_task_and_other_files_intact(self):
+        app = self.workbench()
+        directory = app.passwords.dir / 'logs'
+        directory.mkdir()
+        old = directory / '20261209_010101.log'
+        recent = directory / '20261209_020202_a6cpj_r2.log'
+        pending = directory / '20261209_030303_iss2c0d0.tmp'
+        unrelated = directory / 'notes.log'
+        for file in (old, recent, pending, unrelated):
+            file.touch()
+        source = str(self.file('one.zip'))
+        app.task_history.begin(source)
+        active = self.extraction(source)
+        app._tasks[app._source_key(source)] = active
+        with (patch.object(mx.messagebox, 'askyesno', side_effect=[False, True]),
+              patch.object(mx.messagebox, 'showinfo')):
+            app._delete_saved_logs()
+            self.assertTrue(old.exists())
+            app._delete_saved_logs()
+        self.assertEqual(sorted(directory.iterdir()), [pending, unrelated])
+        self.assertFalse(active.cancel_event.is_set())
+        self.assertIn(source, app.task_history)
+
+    def test_missing_peazip_result_prompts_in_both_layouts(self):
+        app = self.workbench()
+        source = str(self.file('missing.pea'))
+        for layout in ('workbench', 'compact'):
+            with self.subTest(layout=layout):
+                self.assertEqual(app.layout_mode, layout)
+                app._load_file(source)
+                app.task_history.begin(source)
+                task = self.extraction(source)
+                task.result = {'ok': 0, 'total': 1, 'error': 'missing', 'error_code': mx.ErrorCode.PEA_NOT_FOUND}
+                app._tasks[app._source_key(source)] = task
+                with (patch.object(app, '_prompt_peazip_download') as prompt,
+                      patch.object(mx.messagebox, 'showerror') as show_error):
+                    app._collect_finished_tasks()
+                    app.root.update_idletasks()
+                self.assertEqual(app.progress_label.get(), '需要安装 PeaZip')
+                show_error.assert_not_called()
+                prompt.assert_called_once_with()
+                if layout == 'workbench':
+                    app.toggle_layout_mode()
 
     def test_appearance_updates_existing_popdown_and_reuses_evicted_element(self):
         root = self.tk_root()
@@ -1191,33 +1314,17 @@ class InterfaceAndPackagingTests(WorkspaceTest):
                 self.assertTrue(root.bind(shortcut))
             app.file_var.set(str(self.file('archive.enc', b'SSEFE')))
             app._log('previous task')
-            with patch.object(app, '_work') as work:
+            with patch.object(mx.ExtractionTask, '_work') as work:
                 app._start()
-                app._worker.join(timeout=1)
+                task = app.task_for(app.file_var.get())
+                task.thread.join(timeout=1)
             work.assert_called_once()
-            self.assertNotIn('previous task', app._disk_lines)
-            app._log('old log')
+            self.assertNotIn('previous task', task.log_since(0)[0])
             app._clear_log()
-            self.assertFalse(app._disk_lines)
-            self.assertTrue(app.logq.empty())
+            self.assertEqual(app.txt.get('1.0', 'end-1c'), '')
             root.after_cancel(app._pump_job)
             if app._resize_job is not None:
                 root.after_cancel(app._resize_job)
-
-    def test_ui_callback_handles_tcl_teardown_and_pump_handles_missing_worker(self):
-        app = self.app()
-        app.root = Mock()
-        app.root.after.side_effect = tk.TclError('closed')
-        app._closing = False
-        app._ui_call(Mock())
-        app.root.after.assert_called_once()
-        app._closing = True
-        app._ui_call(Mock())
-        app.root.after.assert_called_once()
-        app._worker = None
-        app._close_window = Mock()
-        app._pump()
-        app._close_window.assert_called_once()
 
     def test_diagnoses_both_legacy_and_pyinstaller_6_tcl_layouts(self):
         layouts = (('tcl/tcl8.6', 'tcl/tk8.6'), ('_tcl_data', '_tk_data'))

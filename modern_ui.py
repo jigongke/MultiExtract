@@ -349,12 +349,14 @@ class Workspace:
         ttk.Label(rail, text="MultiExtract", style="WorkspaceBrand.TLabel").pack(anchor="w")
         ttk.Label(rail, text="破壳解压", style="WorkspaceRail.TLabel").pack(
             anchor="w", pady=(1, 20))
-        self.choose = action(rail, "＋  新建任务", app._browse_file, "WorkspaceHistory.TButton")
+        self.choose = action(rail, "＋  选择文件", app._browse_file, "WorkspaceHistory.TButton")
         self.choose.pack(fill="x")
-        ttk.Label(rail, text="历史任务", style="WorkspaceRail.TLabel").pack(
+        action(rail, "选择文件夹", app._browse_source_dir, "WorkspaceHistory.TButton").pack(fill="x", pady=(3, 0))
+        ttk.Label(rail, text="解压任务", style="WorkspaceRail.TLabel").pack(
             anchor="w", pady=(20, 6))
         footer = ttk.Frame(rail, style="WorkspaceRail.TFrame")
         footer.pack(side="bottom", fill="x")
+        action(footer, "问题反馈", app.service.open_feedback, "WorkspaceHistory.TButton").pack(fill="x", pady=(0, 3))
         action(footer, "设置", app.open_settings, "WorkspaceHistory.TButton").pack(fill="x", pady=(0, 3))
         action(footer, "迷你模式", app.toggle_layout_mode, "WorkspaceHistory.TButton").pack(fill="x")
         history_panel = ttk.Frame(rail, style="WorkspaceRail.TFrame")
@@ -414,7 +416,8 @@ class Workspace:
         log_controls = ttk.Frame(self.logs)
         log_controls.pack(fill="x")
         ttk.Label(log_controls, text="任务日志", style="Step.TLabel").pack(side="left")
-        action(log_controls, "清空", app._clear_log).pack(side="right")
+        action(log_controls, "清空显示", app._clear_log).pack(side="right")
+        action(log_controls, "清理已保存日志", app._delete_saved_logs).pack(side="right", padx=5)
         app._mk_log_text(self.logs, height=9, wrap_frame=False)
         self.scroll.bind_wheel()
 
@@ -424,10 +427,10 @@ class Workspace:
         card.pack(fill="x")
         source = ttk.Frame(card, style="WorkspaceRail.TFrame")
         source.pack(fill="x", pady=(0, 6))
-        self.source_picker = action(source, "选择压缩包", app._browse_file, "WorkspaceCardAction.TButton")
+        self.source_picker = action(source, "选择文件", app._browse_file, "WorkspaceCardAction.TButton")
         self.source_picker.pack(side="right", padx=(8, 0))
         self.result_button = action(source, "打开结果", self.open_result, "WorkspaceCardAction.TButton")
-        self.fit_label(source, var=app.file_var, text="或拖入文件", chars=24,
+        self.fit_label(source, var=app.file_var, text="拖入文件或文件夹", chars=24,
                        style="WorkspaceCard.TLabel").pack(side="left", expand=True, fill="x")
 
         presets = ttk.Frame(card, style="WorkspaceRail.TFrame")
@@ -472,10 +475,9 @@ class Workspace:
         app._make_auto_open_checkbutton(self.options, style="Workspace.TCheckbutton").pack(anchor="w")
 
     def select_layer_count(self, count):
-        if not self.app.busy:
-            self.app.cnt.set(count)
-            self.app._on_layers_change()
-            self.update_actions()
+        self.app.cnt.set(count)
+        self.app._on_layers_change()
+        self.update_actions()
 
     def save_layer_preset(self):
         if self.app._save_active_layer_profile(force=True):
@@ -574,7 +576,7 @@ class Workspace:
         app = self.app
         current = getattr(app, '_cur_step', 0)
         result = app.task_history.result(app.file_var.get())
-        if app.busy:
+        if app.task_for(app.file_var.get()):
             state = "已完成" if index < current else "解压中" if index == current else "等待"
         elif result and index <= result["ok"]:
             state = "已完成"
@@ -622,7 +624,7 @@ class Workspace:
     def show_source(self, *_):
         app = self.app
         source = app.file_var.get()
-        self.source_title.set(Path(source).name if source else "选择或拖入压缩包")
+        self.source_title.set(Path(source).name if source else "选择或拖入文件")
         self.update_history()
         self.update_layer_states()
         self.update_result()
@@ -642,6 +644,16 @@ class Workspace:
                                     values=(time_text,))
             self._history_paths = records
             self.history.yview_moveto(old_position)
+        for index, (path, timestamp, _) in enumerate(records):
+            task = self.app.task_for(path)
+            if task:
+                time_text = self.app._task_marker(path, None).strip()
+            else:
+                stamp = datetime.fromtimestamp(timestamp / 1_000_000_000)
+                time_text = stamp.strftime("%H:%M" if stamp.date() == datetime.now().date() else "%m-%d")
+            row = str(index)
+            if self.history.set(row, "time") != time_text:
+                self.history.set(row, "time", time_text)
         source = self.app.file_var.get()
         row = next((str(i) for i, (path, _, _) in enumerate(records) if path == source), None)
         if row is not None and self.history.selection() != (row,):
@@ -653,10 +665,11 @@ class Workspace:
         selected = self.history.selection()
         if not selected:
             return
-        path = self._history_paths[int(selected[0])][0]
-        if self.app.busy:
-            self.update_history()
-        elif path != self.app.file_var.get():
+        index = int(selected[0])
+        if index >= len(self._history_paths):
+            return
+        path = self._history_paths[index][0]
+        if path != self.app.file_var.get():
             self.app._load_file(path, from_history=True)
 
     @staticmethod
@@ -693,8 +706,7 @@ class Workspace:
         return "break"
 
     def can_remove_history(self, source):
-        app = self.app
-        return bool(source) and not (app.busy and source == app._active_source)
+        return bool(source) and not self.app.task_for(source)
 
     def delete_selected_history(self, _event):
         selected = self.history.selection()
@@ -737,23 +749,19 @@ class Workspace:
 
     def update_actions(self):
         app = self.app
-        if app.busy:
-            app.go_btn.pack_forget()
-            app.cancel_btn.pack(side="right")
+        if app.task_for(app.file_var.get()):
+            if not app.cancel_btn.winfo_manager():
+                app.cancel_btn.pack(side="right", padx=(0, 5), after=app.go_btn)
         else:
             app.cancel_btn.pack_forget()
-            app.go_btn.pack(side="right")
-            app.go_btn.configure(state="normal" if os.path.isfile(app.file_var.get()) else "disabled")
         for count, button in self.layer_buttons.items():
             style = "WorkspaceSelected.TButton" if count == app.cnt.get() else "WorkspaceCardAction.TButton"
             saved = " ✓" if app.passwords.has_saved_preset(count) else ""
-            button.configure(text=f"{count} 层{saved}", state="disabled" if app.busy else "normal",
-                             style=style)
-        for control in (self.choose, self.source_picker, self.save_preset):
-            control.configure(state="disabled" if app.busy else "normal")
+            button.configure(text=f"{count} 层{saved}", style=style)
 
     def progress_changed(self, *_):
-        step = (self.app.busy, getattr(self.app, "_cur_step", 0))
+        step = (self.app.file_var.get(), bool(self.app.task_for(self.app.file_var.get())),
+                getattr(self.app, "_cur_step", 0))
         if step != self._last_progress_step:
             self._last_progress_step = step
             self.update_layer_states()

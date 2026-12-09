@@ -7,6 +7,7 @@
 - **多层自动破壳（最多 5 层）**：自动识别并逐层解压 `ZIP`、`RAR`、`7z` 及其分卷（`.7z.001`、`.zip.001`、`.part01.rar` 等），遇到改后缀或伪装文件时自动识别真实文件头，并支持 MP4 内嵌 ZIP 与深度扫描切包。
 - **加密容器支持**：Windows 发布版内置 S.S.E. v3/v4（`.enc`）解密组件，无需安装 Java 或 S.S.E.。支持 PeaZip（`.pea`）后台独立桌面解密，并自动复用密码库候选。
 - **多引擎自动调度**：自动检测本机已安装的 **WinRAR / UnRAR**、**7-Zip**、**Bandizip**（含便携版、常见安装目录、注册表与 `PATH`），单引擎失败自动切换备用引擎，取消时可靠清理整个进程树。
+- **批量和并行解压**：可多选或拖入多个文件，也可以选择文件夹提交当前目录的压缩包。两个任务同时运行，其余排队。点选任务可查看各自的进度、日志和结果，也可单独取消。每个任务使用自己的输出文件夹。
 - **安全与稳健**：
   - 所有压缩包与加密容器先在独立暂存目录解压，发布前全树拦截符号链接、Windows Junction 及路径越界（防 Zip-Slip）。
   - 命令行统一加 `--` 参数终止符防开关/列表文件注入，`.enc` 密码通过子进程环境变量传递不进命令行。
@@ -45,9 +46,9 @@ python multiextract.py
 
 | 快捷键 | 功能 |
 |---|---|
-| `Ctrl+O` | 选择压缩包 / 加密文件 |
+| `Ctrl+O` | 选择一个或多个压缩包 / 加密文件 |
 | `Ctrl+Enter` | 开始解压（在输入框内同样可用） |
-| `Esc` | 取消正在进行的解压任务 |
+| `Esc` | 取消当前选中的解压任务 |
 | `Ctrl+,` | 打开设置（主题 / 字体 / 引擎 / 密码库） |
 | `F1` | 打开错误码速查与 FAQ |
 | `Delete` | 移除选中的历史任务记录 |
@@ -60,6 +61,27 @@ Windows 下的配置文件与本地数据保存在 `%APPDATA%\MultiExtract`：
 - `password_vault.json`：Windows DPAPI 加密的密码历史与层数预设
 - `task_history.sqlite3`：任务历史记录数据库
 - `logs/`：每次任务的详细运行日志
+
+可在「运行日志」或「设置 → 关于」点「清理已保存日志」删除已保存的任务日志。任务历史、密码库和解压结果各自独立保存。
+
+## 反馈和更新服务
+
+配置服务地址后，程序启动时和运行期间每小时检查更新一次。发现新版本时，用户可打开下载页面。用户通过「问题反馈」主动提交说明，可选择附上当前任务的错误代码，提交后可复制工单查询编号。
+
+- `/tickets` 提供编号查询和公开工单列表。旧版反馈编号也可查询对应工单。
+- `/admin/tickets` 用于处理、回复和关闭工单。公开列表只展示管理员单独填写并勾选公开的标题、摘要和状态。
+- 管理登录使用独立的随机口令。把该口令的 SHA-256 十六进制摘要保存到服务数据目录的 `ticket-admin.sha256`，应用会在登录时读取。
+
+服务默认监听在本机回环地址，经 HTTPS 反向代理对外提供服务。也可用 `serve --listen 0.0.0.0 --port 9443 --cert 完整证书链 --key 私钥` 独立提供 HTTPS。更新公开前可保持空公告。
+
+```bash
+python3 service_server.py --data-dir /var/lib/multiextract serve
+python3 service_server.py --data-dir /var/lib/multiextract feedback
+python3 service_server.py --data-dir /var/lib/multiextract publish 3.5.18 \
+  https://github.com/jigongke/MultiExtract/releases/tag/v3.5.18 --notes '版本说明'
+```
+
+构建时用 `python build_windows.py --onefile --service-url https://hk1.jegongke.top:9443` 写入服务地址。本机测试可通过环境变量 `MULTIEXTRACT_SERVICE_URL` 指向回环服务。
 
 ## 打包与测试
 

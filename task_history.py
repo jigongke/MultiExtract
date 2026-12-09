@@ -101,6 +101,9 @@ class TaskHistory:
                 "open_dir": result.get("open_dir"), "cancelled": bool(result.get("cancelled")),
                 "error": bool(result.get("error")), "password_layer": result.get("password_layer"),
             }
+            for field in ("error_code", "log_path"):
+                if result.get(field):
+                    snapshot[field] = result[field]
             self._entries[key] = (source, timestamp, snapshot)
             self._write("UPDATE tasks SET result=? WHERE archive_key=? AND recorded_at=?",
                         (json.dumps(snapshot, ensure_ascii=False), key, timestamp))

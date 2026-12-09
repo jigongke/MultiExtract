@@ -31,8 +31,9 @@ v3.2（历史）：
 
 import sys, os, time, json, math, zipfile, base64, shutil, subprocess, queue, threading, traceback, logging, re, tempfile
 import webbrowser
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
+from copy import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Tuple, Set, Callable
@@ -58,6 +59,8 @@ from tkinter import ttk, filedialog, messagebox
 
 from modern_ui import Workspace, apply_style, hex_to_rgb, luma, mix_hex, rgb_to_hex, shade_hex
 from password_vault import PasswordKeeper
+from service_client import service_url
+from service_ui import ServiceControls
 from task_history import TaskHistory
 from window_chrome import apply_dwm_chrome
 from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_container, encrypted_format
@@ -65,11 +68,12 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.5.17"
+APP_VERSION = "3.6.1"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
 ARCHIVE_EXTS = ('.zip', '.rar', '.7z')
+MAX_PARALLEL_TASKS = 2
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PEAZIP_DOWNLOAD_URL = 'https://peazip.github.io/peazip-64bit.html' if os.name == 'nt' else 'https://peazip.github.io/'
 
@@ -2229,6 +2233,13 @@ class SettingsWindow:
         self.tab_about = sf
         f = ttk.Frame(sf.inner, padding=14)
         f.pack(fill='both', expand=True)
+        actions = ttk.Frame(f)
+        actions.pack(fill='x', pady=(0, 8))
+        ttk.Button(actions, text='检查更新', command=self.app.service.check_manually).pack(side='left')
+        ttk.Button(actions, text='问题反馈', command=self.app.service.open_feedback).pack(side='left', padx=6)
+        if self.app.service.url:
+            ttk.Button(actions, text='查询工单', command=self.app.service.open_tickets).pack(side='left', padx=(0, 6))
+        ttk.Button(actions, text='清理已保存日志', command=self.app._delete_saved_logs).pack(side='left')
         txt = self.about_text = tk.Text(f, wrap='word', relief='flat', borderwidth=0, height=18)
         txt.pack(fill='both', expand=True)
         about = (
@@ -3182,164 +3193,99 @@ def _write_startup_probe():
 # ============================================================
 #  十一、主界面
 # ============================================================
-class MainApp:
-    def __init__(self, initial=None):
-        if os.name == 'nt':
-            try:
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('MultiExtract.Workbench')
-            except (AttributeError, OSError):
-                pass
-        self.settings = Settings()
-        self.passwords = PasswordKeeper(LAYER_MAX)
-        self.engine = EngineManager(pref=self.settings.get('engine_pref', 'auto'),
-                                    manual_path=str(self.settings.get('engine') or ''))
-        self.busy = False
+class ExtractionTask:
+    """One source file, with independent extraction paths and monitor state."""
+
+    def __init__(self, source, outdir, layers, typed_pws, modes, *, engine, passwords,
+                 ratio_hint, keep_final, organize, final_outdir, delete_final_jpg, auto_open):
+        self.source, self.outdir, self.layers = source, outdir, layers
+        self.typed_pws, self.modes = typed_pws, modes
+        self.engine, self.passwords = engine, passwords
+        self.ratio_hint, self.keep_final, self.organize = ratio_hint, keep_final, organize
+        self.final_outdir, self.delete_final_jpg, self.auto_open = final_outdir, delete_final_jpg, auto_open
         self.cancel_event = threading.Event()
-        self._disk_lines = []
-        self._resize_job = None
-        self._system_theme_job = None
-        self._applied_theme_key = None
-        self._last_size = (0, 0)
-        self.settings_window = None
-        self.engine_picker = None
-        self._error_faqs = {}
-        self.workspace = None
-        self.task_history = TaskHistory(app_data_dir() / 'task_history.sqlite3')
-        self._active_source = None
-
-        self.logq = queue.Queue()
-        if self.task_history.storage_error:
-            self._log('无法读取任务历史，暂时只显示本次记录。')
-        self.done_ev = threading.Event()
+        self.thread = None
         self.result = None
-        self._worker = None
-        self._closing = False
-        self._pump_job = None
+        self._state_lock = threading.Lock()
+        self._lines = []
+        self._status = ''
+        self.progress = (0, 0., '等待解压', 0., '')
 
+    def start(self):
+        self._log('开始解压。')
+        self.progress = (0, 0., '准备中', 0., '')
+        self.thread = threading.Thread(target=self._work)
         try:
-            from tkinterdnd2 import TkinterDnD, DND_FILES
-            self.root = TkinterDnD.Tk()
-            self._dnd_tag = DND_FILES
-        except Exception:
-            self.root = tk.Tk()
-            self._dnd_tag = None
+            self.thread.start()
+        except RuntimeError as exc:
+            self._log(f'无法启动任务：{exc}')
+            self.result = {'ok': 0, 'total': self.layers, 'error': str(exc), 'log_path': self._save_disk_log()}
 
-        self.root.title(APP_TITLE)
-        geo = str(self.settings.get('window_geometry') or '')
-        if not re.match(r'^\d+x\d+([+-]\d+[+-]\d+)?$', geo):
-            geo = '1060x950'
-        self.root.geometry(geo)
-        self.root.minsize(940, 780)
-        self.root.option_add('*Font', ('Microsoft YaHei UI', 10))
-
-        # 外观管理器（主题 / 字体 / 背景图）；必须在建控件前初始化
-        self.appearance = Appearance(self.root, self.settings)
-        self.set_window_icon(self.root)
-
-        self._build_ui()
-        self._setup_dnd()
-        self._setup_shortcuts()
-        self._apply_appearance(force=True)
-        self._load_engine_cfg()
-        self.root.bind('<Configure>', self._on_root_configure)
-        self.root.protocol('WM_DELETE_WINDOW', self._on_close)
-
-        if initial and os.path.isfile(initial):
-            self._load_file(os.path.abspath(initial))
-
-        self._log('解压引擎:')
-        self._log(self.engine.summary())
-        self._log('提示: 点"设置"(Ctrl+,) 可切换主题、上传自定义背景图、调整字体。')
-        try:
-            if is_network_path(self_dir()):
-                self._log('运行位置: 网络磁盘')
-        except Exception:
-            pass
-        if not self.engine.available:
-            self._log('提示: 未检测到解压引擎，可安装 WinRAR / 7-Zip / Bandizip 任一种，')
-            self._log('      或点"选择引擎..."手动指定可执行文件。')
-
-        if not self.engine.available:
-            self.root.after(600, lambda: messagebox.showwarning(
-                '未找到解压引擎',
-                '未检测到 WinRAR / 7-Zip / Bandizip。\n\n'
-                '请安装其中任意一种，或点击"选择引擎..."手动指定可执行文件。'))
-
-        self._ensure_pump()
-
-    def _setup_shortcuts(self):
-        self.root.bind('<Control-o>', lambda e: self._browse_file())
-        self.root.bind('<Control-q>', lambda e: self._on_close())
-        self.root.bind('<Control-comma>', lambda e: self.open_settings('theme'))
-        self.root.bind('<F1>', lambda e: self._show_error_help())
-        self.root.bind('<Escape>', lambda e: self._cancel() if self.busy else None)
-        self.root.bind('<Return>', self._on_start_key)
-        self.root.bind('<Control-Return>', self._on_start_key)
-
-    def _on_start_key(self, event):
-        editable = ('Entry', 'TEntry', 'Text', 'TCombobox', 'Listbox', 'Spinbox', 'TSpinbox')
-        if not event.state & 0x4 and event.widget.winfo_class() in editable:
+    def cancel(self):
+        if self.result is not None or self.cancel_event.is_set():
             return
-        self._start()
-        return 'break'
+        self.cancel_event.set()
+        if self.thread is None:
+            self.result = {'ok': 0, 'total': self.layers, 'cancelled': True}
+        else:
+            self._log('正在取消任务…')
 
-    # ---------------- 引擎配置 ----------------
-    def _load_engine_cfg(self):
-        """启动时套用 config.json 中的引擎设置"""
-        pref = str(self.settings.get('engine_pref') or 'auto')
-        self.engine.set_pref(pref)
+    def _log(self, line):
+        with self._state_lock:
+            self._lines.append(line)
+
+    def log_since(self, cursor):
+        with self._state_lock:
+            return self._lines[cursor:], len(self._lines)
+
+    def _save_disk_log(self):
+        pending = None
         try:
-            self.pref_var.set(ENGINE_PREF_LABELS.get(pref, ENGINE_PREF_LABELS['auto']))
-        except Exception:
-            pass
-        manual = str(self.settings.get('engine') or '')
-        if manual and os.path.isfile(manual):
-            try:
-                self.engine.apply_manual(manual)
-                self.engine_var.set(manual)
-                self._log('已载入上次选择的引擎: ' + os.path.basename(manual))
-            except Exception:
-                pass
-        self._refresh_engine_label()
+            logdir = self.passwords.dir / 'logs'
+            logdir.mkdir(parents=True, exist_ok=True)
+            lines, _ = self.log_since(0)
+            prefix = datetime.now().strftime('%Y%m%d_%H%M%S_')
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=logdir,
+                                             prefix=prefix, suffix='.tmp', delete=False) as stream:
+                pending = Path(stream.name)
+                stream.write('\n'.join(lines))
+            return str(pending.replace(pending.with_suffix('.log')))
+        except OSError:
+            return None
+        finally:
+            if pending:
+                try:
+                    pending.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-    def _save_engine_cfg(self, path):
-        self.settings.set('engine', path or '')
-        self.settings.save()
+    def _update_progress(self, step, total, status):
+        with self._state_lock:
+            self._status = status
+            self.progress = (step, (step - 1) / total * 100,
+                             f'第 {step}/{total} 层 — {status}', 0., '')
 
-    def _refresh_engine_label(self):
+    def _update_file_progress(self, percent, speed_str, status_str):
+        pct = max(0., min(100., float(percent or 0)))
+        with self._state_lock:
+            step, overall, label, _, _ = self.progress
+            if step:
+                overall = (step - 1 + pct / 100) / self.layers * 100
+                label = f'第 {step}/{self.layers} 层 — {self._status} {pct:.0f}%'
+            self.progress = (step, overall, label, pct, status_str)
+
+    def _create_output(self, parent):
+        stem = Path(self.source).stem or 'file'
+        Path(parent).mkdir(parents=True, exist_ok=True)
+        return tempfile.mkdtemp(dir=parent, prefix=f'{stem[:120]}_解压_')
+
+    @staticmethod
+    def _remove_empty_output(path):
         try:
-            self.engine_state.set(self.engine.summary_line())
-        except Exception:
-            pass
-
-    def _on_engine_pref_change(self, *_a):
-        pref = next((k for k, v in ENGINE_PREFS if v == self.pref_var.get()), 'auto')
-        self.engine.set_pref(pref)
-        self.settings.set('engine_pref', pref)
-        self.settings.save()
-        self._refresh_engine_label()
-        self._log('首选引擎已切换为: ' + ENGINE_PREF_LABELS.get(pref, pref))
-        order = self.engine.engine_order(None)
-        if order:
-            self._log('  实际尝试顺序: ' + ' → '.join(ENGINE_LABELS.get(k, k) for k in order))
-
-    def open_engine_picker(self):
-        """打开「选择解压引擎」窗口：列出检测到的引擎，点选即用并记住路径"""
-        if getattr(self, 'engine_picker', None) is not None:
-            try:
-                self.engine_picker.win.deiconify()
-                self.engine_picker.win.lift()
-                self.engine_picker.win.focus_force()
-                return
-            except Exception:
-                self.engine_picker = None
-        try:
-            self.engine_picker = EnginePickerWindow(self)
-        except Exception:
-            self.engine_picker = None
-            self._log('打开引擎选择窗口失败，改用文件对话框:')
-            self._log(traceback.format_exc())
-            self._choose_engine()
+            os.rmdir(path)
+        except OSError:
+            return False
+        return True
 
     def _copy_file_cancellable(self, src, dst, chunk=4 * 1024 * 1024):
         """分块复制大文件：随时可取消，避免出现点了取消却还在拷盘的情况"""
@@ -3370,45 +3316,9 @@ class MainApp:
             pass
         return dst
 
-    def _on_organize_change(self):
-        """是否整理最终输出（记忆到 config.json）"""
-        val = bool(self.organize_var.get())
-        self.settings.set('organize_final', val)
-        self.settings.save()
-        self._log('已%s: 整理最终输出' % ('开启' if val else '关闭'))
-
-    def _on_final_out_change(self, _ev=None):
-        path = self.final_out_var.get().strip()
-        self.settings.set('final_outdir', path)
-        self.settings.save()
-        self._log('最终输出位置: %s' % (path if path else '输出目录'))
-
-    def _browse_final_out(self):
-        d = filedialog.askdirectory(title='选择最终输出目录')
-        if d:
-            self.final_out_var.set(os.path.abspath(d))
-            self._on_final_out_change()
-
-    def _clear_final_out(self):
-        self.final_out_var.set('')
-        self._on_final_out_change()
-
-    def _on_delete_final_jpg_change(self):
-        self.settings.set('delete_final_jpg', bool(self.delete_final_jpg_var.get()))
-        self.settings.save()
-
-    def _make_auto_open_checkbutton(self, parent, **options):
-        return ttk.Checkbutton(parent, text='完成后自动打开结果目录',
-                               variable=self.auto_open_result_var,
-                               command=self._on_auto_open_result_change, **options)
-
-    def _on_auto_open_result_change(self):
-        self.settings.set('auto_open_result', bool(self.auto_open_result_var.get()))
-        self.settings.save()
-
-    def _organize_final_output(self, final_dir, outdir, res=None, *, delete_jpg=False):
+    def _organize_final_output(self, final_dir, outdir, res=None, *, delete_jpg=False, target=None):
         """迁移最终输出的子目录和顶层文件，按设置删除顶层 JPG/JPEG。"""
-        if (not final_dir or not self.organize_var.get() or self.cancel_event.is_set()
+        if (not final_dir or not self.organize or self.cancel_event.is_set()
                 or (res and (res.get('cancelled') or res.get('error')))):
             return final_dir
 
@@ -3416,8 +3326,8 @@ class MainApp:
         if is_link_or_junction(src):
             return final_dir
         src = src.resolve()
-        custom = self.final_out_var.get().strip()
-        target = Path(custom or outdir).resolve()
+        custom = bool(target)
+        target = Path(target or outdir).resolve()
         if target != src and target.is_relative_to(src):
             self._log('  最终输出位置在当前解压文件夹内，已跳过整理。')
             return final_dir
@@ -3487,16 +3397,6 @@ class MainApp:
             return moved_folders[0]
         return str(target if emptied else src)
 
-    def _on_keep_final_change(self):
-        """是否在完成后清理中间层（记忆到 config.json）"""
-        val = bool(self.keep_final_var.get())
-        self.settings.set('keep_final_only', val)
-        self.settings.save()
-        if val:
-            self._log('已开启: 解压完成后只保留最终解压文件夹（中间层会被删除，已记住）')
-        else:
-            self._log('已关闭: 解压完成后保留全部层文件夹（已记住）')
-
     def _cleanup_layers(self, layers, res, outdir):
         """解压完成后只保留最终文件夹，删除本次产生的中间层
 
@@ -3506,10 +3406,7 @@ class MainApp:
           · 只删除本次任务在输出目录下新建的层目录，绝不删除最终目录，
             也绝不删除最终目录的上级目录
         """
-        try:
-            if not bool(self.keep_final_var.get()):
-                return
-        except Exception:
+        if not self.keep_final:
             return
         if len(layers) < 2:
             return
@@ -3564,6 +3461,604 @@ class MainApp:
         if skipped:
             self._log('  以下目录未删除（未通过安全校验）: ' +
                       ', '.join(os.path.basename(x) for x in skipped))
+
+    def _work(self):
+        fp, n = self.source, self.layers
+        res = {'ok': 0, 'total': n, 'open_dir': None, 'error': None, 'cancelled': False}
+        outdir = None
+        try:
+            if self.cancel_event.is_set():
+                raise AppError(ErrorCode.CANCELLED)
+            self._log(f'任务: {os.path.basename(fp)}（计划 {n} 层）')
+            if not os.path.isfile(fp):
+                raise AppError(ErrorCode.FILE_NOT_FOUND, fp)
+            if is_multipart_continuation(fp):
+                raise AppError(ErrorCode.FILE_FORMAT_UNKNOWN, '分卷压缩包请选择首卷')
+            current_fmt = sniff_header(fp)
+            if not self.engine.available and (current_fmt not in DECRYPTION_LABELS
+                    and Path(fp).suffix.lower().lstrip('.') not in DECRYPTION_LABELS):
+                raise AppError(ErrorCode.ENGINE_NOT_FOUND)
+            outdir = self._create_output(self.outdir)
+            self._log(f'输出目录: {outdir}')
+            current = fp
+            layer_dirs = []          # 本次任务产生的各层产物目录
+            for idx in range(n):
+                if self.cancel_event.is_set():
+                    res['cancelled'] = True
+                    self._log('任务已取消。')
+                    break
+                step_i = idx + 1
+                mode, force_ext = self.modes.get(step_i, ('auto', 'zip'))
+                pw = self.typed_pws.get(step_i)
+                self._update_progress(step_i, n, '解压中...')
+                self._log('')
+                self._log(f'--- 第 {step_i}/{n} 层 ---  输入: {os.path.basename(current)}')
+                try:
+                    produced, out_layer = self._run_one_step(
+                        current, outdir, mode, force_ext, pw, step_i, current_fmt)
+                    res['ok'] += 1
+                    res['open_dir'] = out_layer
+                    self._log(f'  第{step_i}层成功，产物目录: {os.path.basename(out_layer)}')
+                    self._learn_ratio(current, out_layer)
+                    layer_dirs.append(out_layer)
+                    self._log(f'  产出 {len(produced)} 个文件:')
+                    for f in produced[:12]:
+                        self._log(f'    · {os.path.basename(f)}')
+                    if len(produced) > 12:
+                        self._log(f'    · 另 {len(produced)-12} 个...')
+                    if idx < n - 1:
+                        nxt = self._find_next_layer(produced)
+                        if nxt:
+                            current = nxt
+                            current_fmt = sniff_header(current)
+                            self._log(f'  下一层输入已切换为本层产物: {os.path.basename(nxt)}')
+                        else:
+                            self._log('  未发现下一层压缩数据 → 提前终止。')
+                            break
+                except AppError as e:
+                    if e.code == ErrorCode.CANCELLED:
+                        res['cancelled'] = True
+                        self._log('任务已取消。')
+                        break
+                    self._log(f'错误: {e}')
+                    res['error'] = str(e)
+                    res['error_code'] = e.code
+                    if e.code in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED):
+                        res['password_layer'] = step_i
+                    break
+                except Exception as e:
+                    self._log(f'错误: [未分类] {e}')
+                    res['error'] = str(e)
+                    break
+            if self.cancel_event.is_set():
+                res['cancelled'] = True
+            self._cleanup_layers(layer_dirs, res, outdir)
+            if res['open_dir'] and not (res['cancelled'] or res['error']):
+                target = None
+                separate_target = (self.organize and self.final_outdir
+                                   and Path(self.final_outdir).resolve() != Path(self.outdir).resolve())
+                if separate_target:
+                    try:
+                        target = self._create_output(self.final_outdir)
+                    except (OSError, RuntimeError) as exc:
+                        self._log(f'  无法创建最终输出目录，保留本任务的解压目录：{exc}')
+                organized = self._organize_final_output(
+                    res['open_dir'], outdir, res, delete_jpg=self.delete_final_jpg, target=target or outdir)
+                if target and self._remove_empty_output(target):
+                    target = None
+                if target and (organized == target or Path(organized).is_relative_to(target)):
+                    res['open_dir'] = target
+                else:
+                    res['open_dir'] = outdir
+        except AppError as e:
+            if e.code == ErrorCode.CANCELLED:
+                res['cancelled'] = True
+            else:
+                res['error'] = str(e)
+                res['error_code'] = e.code
+                self._log(f'致命错误: {e}')
+        except Exception as exc:
+            res['error'] = str(exc) or '未分类异常'
+            self._log('致命错误: ' + traceback.format_exc())
+        finally:
+            if self.cancel_event.is_set():
+                res['cancelled'] = True
+            if outdir:
+                if self._remove_empty_output(outdir):
+                    if res['open_dir'] == outdir:
+                        res['open_dir'] = None
+                elif not res['open_dir'] or Path(res['open_dir']).is_relative_to(outdir):
+                    res['open_dir'] = outdir
+            self._log('')
+            self._log('=' * 62)
+            if res['cancelled']:
+                self._log(f"结束: 用户取消（已完成 {res['ok']}/{n} 层）。")
+            else:
+                self._log(f"结束: {res['ok']}/{n} 层成功。")
+            log_path = self._save_disk_log()
+            if log_path:
+                res['log_path'] = log_path
+            self.result = res
+
+
+    def _learn_ratio(self, archive, out_layer):
+        """记录本层实际压缩比，下次据此把 GUI 引擎的进度估算得更准"""
+        try:
+            if not archive or not os.path.isfile(archive):
+                return
+            arch_size = os.path.getsize(archive)
+            out_size = get_dir_size(out_layer)
+            if arch_size <= 0 or out_size <= 0:
+                return
+            ratio = max(0.2, min(50.0, out_size / float(arch_size)))
+            self.ratio_hint = round(ratio, 2)
+        except Exception:
+            pass
+
+    def _find_next_layer(self, files):
+        if self.cancel_event.is_set():
+            return None
+        files = [f for f in files if not is_multipart_continuation(f)]
+        for f in files:
+            if is_multipart_first_volume(f) or Path(f).suffix.lower() in ARCHIVE_EXTS:
+                return f
+        for f in files:
+            if sniff_header(f):
+                return f
+        for f in files:
+            if self.cancel_event.is_set():
+                return None
+            if embedded_mp4_zip_offset(f) is not None:
+                return f
+        big = []
+        for f in files:
+            try:
+                size = os.path.getsize(f)
+            except OSError:
+                continue
+            if size >= 1024 * 1024:
+                big.append((size, f))
+        if big:
+            big.sort(key=lambda item: item[0], reverse=True)
+            for _, f in big[:3]:
+                if self.cancel_event.is_set():
+                    return None
+                hits = deep_scan(f, cancel_event=self.cancel_event)
+                if hits and Path(f).suffix.lower() == '.mp4':
+                    # PK 字节可能出现在普通视频数据里，要求 ZIP 中央目录真实存在。
+                    if all(fmt == 'zip' for fmt, _offset in hits) and not zipfile.is_zipfile(f):
+                        continue
+                if hits:
+                    return f
+        return None
+
+    def _run_one_step(self, filepath, outdir, mode, force_ext, pw, step_i, current_fmt):
+        if current_fmt in DECRYPTION_LABELS:
+            return self._decrypt_layer(filepath, outdir, pw, step_i, current_fmt)
+        if not current_fmt and Path(filepath).suffix.lower().lstrip('.') in DECRYPTION_LABELS:
+            raise AppError(ErrorCode.FILE_FORMAT_UNKNOWN, '未找到支持的加密封装文件头')
+        first_volume = is_multipart_first_volume(filepath)
+        if first_volume and (mode != 'force' or force_ext == first_volume):
+            return self._extract_layer(filepath, outdir, mode, force_ext, pw, step_i, first_volume)
+        if not current_fmt and (mode != 'force' or force_ext == 'zip'):
+            offset = embedded_mp4_zip_offset(filepath)
+            if offset is not None:
+                self._log(f'  MP4 内嵌 ZIP 已定位（偏移 {offset} 字节），正在提取压缩数据…')
+                with tempfile.TemporaryDirectory(prefix='.内嵌ZIP-', dir=outdir) as staging:
+                    staged = os.path.join(staging, Path(filepath).with_suffix('.zip').name)
+                    split_file(filepath, staged, offset, cancel_event=self.cancel_event)
+                    return self._extract_layer(staged, outdir, mode, force_ext, pw, step_i, 'zip')
+        return self._extract_layer(filepath, outdir, mode, force_ext, pw, step_i, current_fmt)
+
+    def _decrypt_layer(self, filepath, outdir, password, step, fmt):
+        label = DECRYPTION_LABELS[fmt]
+        candidates = [candidate for candidate in self.passwords.candidates_for(password) if candidate]
+        if not candidates and fmt != 'pea':
+            raise AppError(ErrorCode.PASSWORD_ENCRYPTED, f'请填写这一层的 {label} 解密密码')
+        attempts = candidates or [None]
+
+        stem = Path(filepath).stem or 'file'
+        if fmt == 'enc' and Path(stem).suffix.lower() == '.mp4':
+            stem = Path(stem).stem or 'file'
+        dest = unique_dirpath(outdir, f'{stem}_解压{step}')
+        self._log(f'  识别到 {label}，正在解密并校验完整性…')
+        status = f'{label} 解密中…'
+        if fmt == 'pea' and os.name != 'nt':
+            status = '如弹出 Pea 窗口，请在其中填写密码。'
+            self._log(f'  {status}')
+        self._update_file_progress(0, '', status)
+
+        def stage_input(source, staged):
+            try:
+                os.link(source, staged)
+            except OSError:
+                self._copy_file_cancellable(source, staged)
+
+        for index, candidate in enumerate(attempts, 1):
+            if self.cancel_event.is_set():
+                raise AppError(ErrorCode.CANCELLED)
+            if index == 2 and password:
+                self._log(f'  第{step}层 当前密码未能解密，正在按顺序尝试密码库中的其他密码。')
+            if candidate:
+                self._log(f'  第{step}层 尝试解密密码 {index}/{len(attempts)} …')
+            try:
+                files = decrypt_container(fmt, filepath, dest, candidate, self.cancel_event, stage_input)
+            except DecryptionError as exc:
+                if exc.kind == 'password_wrong' or (fmt == 'pea' and exc.kind in ('failed', 'empty')):
+                    # Pea 的失败退出码也可能表示容器损坏，保留原始诊断。
+                    code = ErrorCode.PASSWORD_WRONG if exc.kind == 'password_wrong' else ErrorCode.DECRYPTION_FAILED
+                    last_error = AppError(code, str(exc))
+                    continue
+                code = {
+                    'cancelled': ErrorCode.CANCELLED,
+                    'timeout': ErrorCode.EXTRACT_TIMEOUT,
+                    'password_required': ErrorCode.PASSWORD_ENCRYPTED,
+                    'pea_missing': ErrorCode.PEA_NOT_FOUND,
+                    'unsupported': ErrorCode.SSE_UNSUPPORTED,
+                    'start': ErrorCode.PROCESS_START_FAILED,
+                }.get(exc.kind, ErrorCode.DECRYPTION_FAILED)
+                raise AppError(code, str(exc)) from None
+            self.passwords.record_success(candidate)
+            self._update_file_progress(100, '', f'{label} 解密完成')
+            return files, dest
+        raise last_error
+
+    def _extract_layer(self, filepath, outdir, mode, force_ext, pw, step_i, current_fmt):
+        stem = Path(filepath).stem or 'file'
+        layer_dir = unique_dirpath(outdir, f"{stem}_解压{step_i}")
+        try:
+            os.makedirs(layer_dir)
+        except PermissionError:
+            raise AppError(ErrorCode.PERMISSION_DENIED, layer_dir)
+        self._log(f'  本层产物文件夹: {os.path.basename(layer_dir)}')
+
+        if self.cancel_event.is_set():
+            raise AppError(ErrorCode.CANCELLED)
+
+        head = is_multipart_first_volume(filepath) or sniff_header(filepath) or current_fmt
+        fmt = force_ext if mode == 'force' else head
+        if fmt in ('zip', 'rar', '7z'):
+            self._log(f'  使用 {fmt.upper()} 格式解压')
+            with self._prepare_archive(filepath, fmt, outdir, stem) as archive:
+                files = self._try_passwords(archive, layer_dir, pw, fmt=fmt, step=step_i)
+            return files, layer_dir
+
+        first = force_ext if force_ext in ('zip', 'rar', '7z') else 'zip'
+        order = [first] + [x for x in ('zip', 'rar', '7z') if x != first]
+        for fmt in order:
+            if self.cancel_event.is_set():
+                raise AppError(ErrorCode.CANCELLED)
+            try:
+                self._log(f'  文件头不是 zip/rar/7z → 以 .{fmt} 尝试解压')
+                with self._prepare_archive(filepath, fmt, outdir, stem) as archive:
+                    files = self._try_passwords(archive, layer_dir, pw, fmt=fmt, step=step_i)
+                return files, layer_dir
+            except _UnsafeExtractionOutput:
+                raise
+            except AppError as exc:
+                if exc.code in (ErrorCode.CANCELLED, ErrorCode.FILE_LOCKED, ErrorCode.PERMISSION_DENIED):
+                    raise
+                last_error = exc
+                self._log(f'    .{fmt} 尝试失败: {exc}')
+
+        self._log('  三种强制格式均失败 → 深度扫描文件内部...')
+        hits = deep_scan(filepath, cancel_event=self.cancel_event)
+        if self.cancel_event.is_set():
+            raise AppError(ErrorCode.CANCELLED)
+        password_error = None
+        for fmt, offset in hits[:3]:
+            try:
+                with tempfile.TemporaryDirectory(prefix='.切包-', dir=outdir) as tmp:
+                    cut = os.path.join(tmp, f'{stem}.{fmt}')
+                    self._log(f'  切出 {fmt.upper()} 数据（偏移 {offset} 字节）')
+                    split_file(filepath, cut, offset, cancel_event=self.cancel_event)
+                    files = self._try_passwords(cut, layer_dir, pw, fmt=fmt, step=step_i)
+                return files, layer_dir
+            except _UnsafeExtractionOutput:
+                raise
+            except AppError as exc:
+                if exc.code in (ErrorCode.CANCELLED, ErrorCode.FILE_LOCKED, ErrorCode.PERMISSION_DENIED):
+                    raise
+                if exc.code in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED):
+                    password_error = exc
+                last_error = exc
+                self._log(f'    偏移 {offset} 尝试失败: {exc}')
+        raise password_error or last_error
+
+    @contextmanager
+    def _prepare_archive(self, filepath, fmt, outdir, stem):
+        filepath = os.path.abspath(filepath)
+        fmt = fmt.lstrip('.').lower()
+        if Path(filepath).suffix.lower() == '.' + fmt or is_multipart_first_volume(filepath) == fmt:
+            yield filepath
+            return
+
+        # 每次使用独立的暂存名，失败、取消或完成时都清理。
+        with tempfile.TemporaryDirectory(prefix='.识别-', dir=outdir) as staging:
+            archive = os.path.join(staging, f'{stem}.{fmt}')
+            try:
+                os.link(filepath, archive)
+            except OSError:
+                try:
+                    self._copy_file_cancellable(filepath, archive)
+                except OSError as exc:
+                    if is_file_locked_error(exc):
+                        raise AppError(ErrorCode.FILE_LOCKED, filepath) from exc
+                    if isinstance(exc, PermissionError):
+                        raise AppError(ErrorCode.PERMISSION_DENIED, archive) from exc
+                    raise
+                self._log(f'  已暂存并更换扩展名: {os.path.basename(archive)}')
+            yield archive
+
+    def _try_passwords(self, archive, outdir, pw, fmt, step):
+        # v3.3: 进度监控对所有引擎都生效
+        #   · 命令行引擎 → 解析引擎输出的百分比
+        #   · 图形界面引擎 → 按输出体积增长估算
+        #   · ZIP 包 → 用中央目录里的解压后总大小做精确分母
+        archive_size = 0
+        try:
+            archive_size = os.path.getsize(archive)
+        except Exception:
+            pass
+
+        expected = estimate_uncompressed_size(archive)
+        if expected > 0:
+            self._log('  包内解压后总大小 %s → 进度条按精确百分比显示。'
+                      % get_file_size_str(expected))
+
+        monitor = ExtractProgressMonitor(
+            archive_size=archive_size,
+            outdir=outdir,
+            progress_cb=self._update_file_progress,
+            cancel_event=self.cancel_event,
+            expected_size=expected,
+            ratio_hint=self.ratio_hint,
+        )
+
+        last_password_error = None
+        for index, p in enumerate(self.passwords.candidates_for(pw), 1):
+            if self.cancel_event.is_set():
+                raise AppError(ErrorCode.CANCELLED)
+            if index == 2 and pw:
+                self._log(f'  第{step}层 当前密码未能解压，正在按顺序尝试密码库中的其他密码。')
+            shown = ('*' * len(p)) if p else '(无密码)'
+            self._log(f'  第{step}层 尝试密码 {shown} ...')
+            monitor.reset_engine_percent()
+            monitor.start()
+            try:
+                try:
+                    files = self.engine.extract(
+                        archive, outdir, password=p, fmt=fmt,
+                        line_cb=lambda s: self._log('    ' + s),
+                        cancel_event=self.cancel_event, progress_monitor=monitor)
+                finally:
+                    monitor.stop()
+            except AppError as exc:
+                if exc.code not in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED,
+                                    ErrorCode.EXTRACT_NO_OUTPUT):
+                    raise
+                last_password_error = exc
+                self._update_file_progress(0, '', '')
+                continue
+
+            self._update_file_progress(100, '', '解压完成 ✓')
+            if p:
+                self.passwords.record_success(p)
+                self._log('  密码正确（已记入本层记忆）。')
+            return files
+        if last_password_error and last_password_error.code == ErrorCode.PASSWORD_ENCRYPTED:
+            raise last_password_error
+        raise AppError(ErrorCode.PASSWORD_WRONG, f'第{step}层所有密码均不正确')
+
+
+class MainApp:
+    def __init__(self, initial=None):
+        if os.name == 'nt':
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('MultiExtract.Workbench')
+            except (AttributeError, OSError):
+                pass
+        self.settings = Settings()
+        self.passwords = PasswordKeeper(LAYER_MAX)
+        self.engine = EngineManager(pref=self.settings.get('engine_pref', 'auto'),
+                                    manual_path=str(self.settings.get('engine') or ''))
+        self._tasks = {}
+        self._draft_sources = ()
+        self._application_lines = deque(maxlen=300)
+        self._log_view = None
+        self._log_cursor = 0
+        self._pea_prompt_open = False
+        self._compact_tasks = None
+        self._cur_step = 0
+        self._resize_job = None
+        self._system_theme_job = None
+        self._applied_theme_key = None
+        self._last_size = (0, 0)
+        self.settings_window = None
+        self.engine_picker = None
+        self._error_faqs = {}
+        self.workspace = None
+        self.task_history = TaskHistory(app_data_dir() / 'task_history.sqlite3')
+
+        self.logq = queue.Queue()
+        if self.task_history.storage_error:
+            self._log('无法读取任务历史，暂时只显示本次记录。')
+        self._closing = False
+        self._pump_job = None
+
+        try:
+            from tkinterdnd2 import TkinterDnD, DND_FILES
+            self.root = TkinterDnD.Tk()
+            self._dnd_tag = DND_FILES
+        except Exception:
+            self.root = tk.Tk()
+            self._dnd_tag = None
+
+        self.root.title(APP_TITLE)
+        geo = str(self.settings.get('window_geometry') or '')
+        if not re.match(r'^\d+x\d+([+-]\d+[+-]\d+)?$', geo):
+            geo = '1060x950'
+        self.root.geometry(geo)
+        self.root.minsize(940, 780)
+        self.root.option_add('*Font', ('Microsoft YaHei UI', 10))
+
+        resource_dir = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
+        self.service = ServiceControls(self.root, APP_VERSION, service_url(resource_dir),
+                                       self._selected_error_code)
+        # 外观管理器（主题 / 字体 / 背景图）；必须在建控件前初始化
+        self.appearance = Appearance(self.root, self.settings)
+        self.set_window_icon(self.root)
+
+        self._build_ui()
+        self._setup_dnd()
+        self._setup_shortcuts()
+        self._apply_appearance(force=True)
+        self._load_engine_cfg()
+        self.root.bind('<Configure>', self._on_root_configure)
+        self.root.protocol('WM_DELETE_WINDOW', self._on_close)
+
+        if initial:
+            self._select_paths((initial,) if isinstance(initial, (str, os.PathLike)) else initial)
+
+        self._log('解压引擎:')
+        self._log(self.engine.summary())
+        self._log('提示: 点"设置"(Ctrl+,) 可切换主题、上传自定义背景图、调整字体。')
+        try:
+            if is_network_path(self_dir()):
+                self._log('运行位置: 网络磁盘')
+        except Exception:
+            pass
+        if not self.engine.available:
+            self._log('提示: 未检测到解压引擎，可安装 WinRAR / 7-Zip / Bandizip 任一种，')
+            self._log('      或点"选择引擎..."手动指定可执行文件。')
+
+        if not self.engine.available:
+            self.root.after(600, lambda: messagebox.showwarning(
+                '未找到解压引擎',
+                '未检测到 WinRAR / 7-Zip / Bandizip。\n\n'
+                '请安装其中任意一种，或点击"选择引擎..."手动指定可执行文件。'))
+
+        self._ensure_pump()
+
+    def _setup_shortcuts(self):
+        self.root.bind('<Control-o>', lambda e: self._browse_file())
+        self.root.bind('<Control-q>', lambda e: self._on_close())
+        self.root.bind('<Control-comma>', lambda e: self.open_settings('theme'))
+        self.root.bind('<F1>', lambda e: self._show_error_help())
+        self.root.bind('<Escape>', lambda e: self._cancel())
+        self.root.bind('<Return>', self._on_start_key)
+        self.root.bind('<Control-Return>', self._on_start_key)
+
+    def _on_start_key(self, event):
+        editable = ('Entry', 'TEntry', 'Text', 'TCombobox', 'Listbox', 'Spinbox', 'TSpinbox')
+        if not event.state & 0x4 and event.widget.winfo_class() in editable:
+            return
+        self._start()
+        return 'break'
+
+    # ---------------- 引擎配置 ----------------
+    def _load_engine_cfg(self):
+        """启动时套用 config.json 中的引擎设置"""
+        pref = str(self.settings.get('engine_pref') or 'auto')
+        self.engine.set_pref(pref)
+        try:
+            self.pref_var.set(ENGINE_PREF_LABELS.get(pref, ENGINE_PREF_LABELS['auto']))
+        except Exception:
+            pass
+        manual = str(self.settings.get('engine') or '')
+        if manual and os.path.isfile(manual):
+            try:
+                self.engine.apply_manual(manual)
+                self.engine_var.set(manual)
+                self._log('已载入上次选择的引擎: ' + os.path.basename(manual))
+            except Exception:
+                pass
+        self._refresh_engine_label()
+
+    def _save_engine_cfg(self, path):
+        self.settings.set('engine', path or '')
+        self.settings.save()
+
+    def _refresh_engine_label(self):
+        try:
+            self.engine_state.set(self.engine.summary_line())
+        except Exception:
+            pass
+
+    def _on_engine_pref_change(self, *_a):
+        pref = next((k for k, v in ENGINE_PREFS if v == self.pref_var.get()), 'auto')
+        self.engine.set_pref(pref)
+        self.settings.set('engine_pref', pref)
+        self.settings.save()
+        self._refresh_engine_label()
+        self._log('首选引擎已切换为: ' + ENGINE_PREF_LABELS.get(pref, pref))
+        order = self.engine.engine_order(None)
+        if order:
+            self._log('  实际尝试顺序: ' + ' → '.join(ENGINE_LABELS.get(k, k) for k in order))
+
+    def open_engine_picker(self):
+        """打开「选择解压引擎」窗口：列出检测到的引擎，点选即用并记住路径"""
+        if getattr(self, 'engine_picker', None) is not None:
+            try:
+                self.engine_picker.win.deiconify()
+                self.engine_picker.win.lift()
+                self.engine_picker.win.focus_force()
+                return
+            except Exception:
+                self.engine_picker = None
+        try:
+            self.engine_picker = EnginePickerWindow(self)
+        except Exception:
+            self.engine_picker = None
+            self._log('打开引擎选择窗口失败，改用文件对话框:')
+            self._log(traceback.format_exc())
+            self._choose_engine()
+
+    def _on_organize_change(self):
+        """是否整理最终输出（记忆到 config.json）"""
+        val = bool(self.organize_var.get())
+        self.settings.set('organize_final', val)
+        self.settings.save()
+        self._log('已%s: 整理最终输出' % ('开启' if val else '关闭'))
+
+    def _on_final_out_change(self, _ev=None):
+        path = self.final_out_var.get().strip()
+        self.settings.set('final_outdir', path)
+        self.settings.save()
+        self._log('最终输出位置: %s' % (path if path else '输出目录'))
+
+    def _browse_final_out(self):
+        d = filedialog.askdirectory(title='选择最终输出目录')
+        if d:
+            self.final_out_var.set(os.path.abspath(d))
+            self._on_final_out_change()
+
+    def _clear_final_out(self):
+        self.final_out_var.set('')
+        self._on_final_out_change()
+
+    def _on_delete_final_jpg_change(self):
+        self.settings.set('delete_final_jpg', bool(self.delete_final_jpg_var.get()))
+        self.settings.save()
+
+    def _make_auto_open_checkbutton(self, parent, **options):
+        return ttk.Checkbutton(parent, text='完成后自动打开结果目录',
+                               variable=self.auto_open_result_var,
+                               command=self._on_auto_open_result_change, **options)
+
+    def _on_auto_open_result_change(self):
+        self.settings.set('auto_open_result', bool(self.auto_open_result_var.get()))
+        self.settings.save()
+
+    def _on_keep_final_change(self):
+        """是否在完成后清理中间层（记忆到 config.json）"""
+        val = bool(self.keep_final_var.get())
+        self.settings.set('keep_final_only', val)
+        self.settings.save()
+        if val:
+            self._log('已开启: 解压完成后只保留最终解压文件夹（中间层会被删除，已记住）')
+        else:
+            self._log('已关闭: 解压完成后保留全部层文件夹（已记住）')
 
     def _on_layers_change(self, *_a):
         """连续解压次数：下拉选择 + 自动记忆"""
@@ -3764,17 +4259,19 @@ class MainApp:
                 pass
         self._resize_job = self.root.after(180, lambda: self._relayout_background())
 
+    @property
+    def busy(self):
+        return bool(self._tasks)
+
     def _on_close(self):
-        if self._worker is not None and self._worker.is_alive():
-            if not self._closing:
-                self._closing = True
-                self._cancel()
-            return
-        self._close_window()
+        if self.busy:
+            self._closing = True
+            for task in self._tasks.values():
+                task.cancel()
+        else:
+            self._close_window()
 
     def _close_window(self):
-        if self._active_source and self.done_ev.is_set() and self.result is not None:
-            self.task_history.finish(self._active_source, self.result)
         if self._pump_job is not None:
             self.root.after_cancel(self._pump_job)
             self._pump_job = None
@@ -3951,6 +4448,7 @@ class MainApp:
         self._steps_host = None
 
         self.workspace = None
+        self._compact_tasks = None
         if self.layout_mode == 'compact':
             self.root.overrideredirect(False)
             self._build_compact()
@@ -3959,6 +4457,7 @@ class MainApp:
 
         self._apply_mode_geometry()
         self._refresh_engine_label()
+        self._refresh_task_controls()
         # 布局重建不会影响日志泵，但断链时这里顺手复活一次
         self._ensure_pump()
     # ---------------- 共用小部件 ----------------
@@ -4151,10 +4650,19 @@ class MainApp:
 
         row = ttk.Frame(fdrop)
         row.pack(fill='x')
-        ttk.Entry(row, textvariable=self.file_var).pack(side='left', fill='x',
-                                                       expand=True, padx=(0, 5))
-        ttk.Button(row, text='\u6D4F\u89C8...',
-                   command=self._browse_file).pack(side='left')
+        source_entry = ttk.Entry(row, textvariable=self.file_var)
+        source_entry.pack(side='left', fill='x', expand=True, padx=(0, 5))
+        source_entry.bind('<KeyRelease>', self._on_manual_source_edit)
+        ttk.Button(row, text='文件', command=self._browse_file).pack(side='left')
+        ttk.Button(row, text='文件夹', command=self._browse_source_dir).pack(side='left', padx=(4, 0))
+
+        task_row = ttk.Frame(fdrop)
+        task_row.pack(fill='x', pady=(5, 0))
+        self._compact_tasks = ttk.Combobox(task_row, state='readonly', width=13)
+        self._compact_tasks.pack(side='left', fill='x', expand=True)
+        self._compact_tasks.bind('<<ComboboxSelected>>', self._select_compact_task)
+        self._compact_result = ttk.Button(task_row, text='打开结果', command=self._open_selected_result)
+        self._compact_result.pack(side='right', padx=(4, 0))
 
         row2 = ttk.Frame(fdrop)
         row2.pack(fill='x', pady=(5, 0))
@@ -4249,6 +4757,9 @@ class MainApp:
         # 关键：即使收起也完整创建 self.txt
         self._drawer_log = ttk.LabelFrame(top, text='\U0001F4DC \u5B9E\u65F6\u65E5\u5FD7',
                                           padding=6)
+        log_actions = ttk.Frame(self._drawer_log)
+        log_actions.pack(fill='x', pady=(0, 4))
+        ttk.Button(log_actions, text='清理已保存日志', command=self._delete_saved_logs).pack(side='right')
         self._mk_log_text(self._drawer_log, height=8, wrap_frame=False)
 
         # 按当前抽屉状态决定是否 pack
@@ -4256,14 +4767,6 @@ class MainApp:
             self._drawer_pw.pack(fill='both', expand=True, pady=(6, 0))
         if self._drawer_log_open:
             self._drawer_log.pack(fill='both', expand=True, pady=(6, 0))
-
-        # 恢复按钮状态
-        if getattr(self, 'busy', False):
-            try:
-                self.go_btn.configure(state='disabled')
-                self.cancel_btn.configure(state='normal')
-            except Exception:
-                pass
 
     # ---------------- 迷你舱抽屉控制 ----------------
     def _toggle_drawer_pw(self):
@@ -4311,20 +4814,7 @@ class MainApp:
             pass
     # ---------------- 模式无缝切换 ----------------
     def toggle_layout_mode(self):
-        """双模式切换：保留日志、每层输入与窗口状态。
-
-        解压进行中禁止切换：销毁重建控件会打断 _pump 的 after 链，
-        并可能与主线程正在执行的进度更新撞车。
-        """
-        if getattr(self, 'busy', False):
-            try:
-                messagebox.showinfo(
-                    '任务进行中',
-                    '解压任务正在运行，无法切换布局。\n\n'
-                    '请等待完成，或先点「取消」。')
-            except Exception:
-                pass
-            return
+        """双模式切换时保留日志、每层输入与窗口状态。"""
         # 1. 暂存日志
         log_text = ''
         try:
@@ -4657,34 +5147,117 @@ class MainApp:
         self._handle_dropped_paths(self.root.tk.splitlist(ev.data or ''))
 
     def _handle_dropped_paths(self, files):
-        if self.busy:
-            return
-        paths = [self._drop_path(raw) for raw in files or ()]
-        fp = next((path for path in paths if os.path.isfile(path)), None)
-        if fp:
-            self._load_file(fp)
-            if len(paths) > 1:
-                self._log(f'检测到 {len(paths)} 个拖入项，已载入首个文件：{os.path.basename(fp)}')
-        if any(os.path.isdir(path) for path in paths):
-            self._log('暂不支持直接拖入文件夹，请拖入压缩包或加密文件')
+        self._select_paths(self._drop_path(raw) for raw in files or ())
 
-    def _log(self, s):
-        self.logq.put(s)
-        try:
-            self._disk_lines.append(s)
-        except Exception:
-            pass
+    @staticmethod
+    def _source_key(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    @staticmethod
+    def _folder_archives(folder):
+        for item in sorted(Path(folder).iterdir(), key=lambda p: p.name.casefold()):
+            if not item.is_file() or is_multipart_continuation(item):
+                continue
+            ext = item.suffix.lower()
+            if (ext in ARCHIVE_EXTS or ext.lstrip('.') in DECRYPTION_LABELS
+                    or is_multipart_first_volume(item) or sniff_header(item)
+                    or embedded_mp4_zip_offset(item) is not None):
+                yield str(item)
+
+    def _select_paths(self, paths):
+        if self._closing:
+            return
+        selected = {}
+        for raw in paths:
+            if not raw:
+                continue
+            path = os.path.abspath(raw)
+            if os.path.isdir(path):
+                try:
+                    for item in self._folder_archives(path):
+                        selected.setdefault(self._source_key(item), item)
+                except OSError as exc:
+                    messagebox.showwarning('读取文件夹失败', f'{path}\n{exc}', parent=self.root)
+            elif os.path.isfile(path) and not is_multipart_continuation(path):
+                selected.setdefault(self._source_key(path), path)
+        draft = tuple(path for key, path in selected.items() if key not in self._tasks)
+        if draft:
+            self._draft_sources = draft
+            self._load_file(draft[0])
+        elif selected:
+            self._load_file(next(iter(selected.values())), from_history=True)
+        else:
+            messagebox.showwarning('没有可解压文件', '文件夹仅选择当前层的压缩包和加密文件。分卷请选择首卷。',
+                                   parent=self.root)
+
+    def _browse_source_dir(self):
+        folder = filedialog.askdirectory(title='选择待解压文件夹', parent=self.root)
+        if folder:
+            self._select_paths((folder,))
+
+    def _log(self, line):
+        self.logq.put(line)
 
     def _clear_log(self):
-        self._disk_lines.clear()
+        if self._log_view is None:
+            self._application_lines.clear()
+            self._collect_app_logs()
+            self._application_lines.clear()
+        elif isinstance(self._log_view, ExtractionTask):
+            _, self._log_cursor = self._log_view.log_since(self._log_cursor)
+        self._write_log('', replace=True)
+
+    def _delete_saved_logs(self):
+        logdir = self.passwords.dir / 'logs'
         try:
-            while True:
-                self.logq.get_nowait()
-        except queue.Empty:
-            pass
+            files = [path for path in logdir.glob('*.log')
+                     if re.fullmatch(r'\d{8}_\d{6}(?:_[a-z0-9_]+)?\.log', path.name)
+                     and path.is_file() and not is_link_or_junction(path)
+                     ] if not is_link_or_junction(logdir) else []
+        except OSError:
+            messagebox.showwarning('清理日志', '无法读取日志目录。', parent=self.root)
+            return
+        if not files:
+            messagebox.showinfo('清理日志', '目前没有可清理的已保存任务日志。', parent=self.root)
+            return
+        if not messagebox.askyesno('清理日志', f'删除  {len(files)}  份已保存的任务日志？',
+                                   parent=self.root, default=messagebox.NO):
+            return
+        deleted, failed = 0, 0
+        for path in files:
+            try:
+                path.unlink()
+                deleted += 1
+                if self._log_view == str(path):
+                    self._write_log('', replace=True)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                failed += 1
+        summary = f'已清理 {deleted} 份任务日志。'
+        if failed:
+            summary += f'\n有 {failed} 份无法删除。'
+        messagebox.showinfo('清理日志', summary, parent=self.root)
+
+    def _write_log(self, content, *, replace=False):
+        if not replace and not content:
+            return
         self.txt.configure(state='normal')
-        self.txt.delete('1.0', 'end')
+        if replace:
+            self.txt.delete('1.0', 'end')
+        if content:
+            self.txt.insert('end', content)
+            self.txt.see('end')
         self.txt.configure(state='disabled')
+
+    def _collect_app_logs(self):
+        lines = []
+        while True:
+            try:
+                lines.append(self.logq.get_nowait())
+            except queue.Empty:
+                self._application_lines.extend(lines)
+                return lines
 
     def _ensure_pump(self):
         """保证「日志泵」始终有一条在跑。
@@ -4702,74 +5275,62 @@ class MainApp:
             self._pump_running = False
 
     def _drain_log(self):
-        """把队列里积压的日志一次性写进文本框（批量插入，长日志不卡）"""
-        txt = getattr(self, 'txt', None)
-        if txt is None:
+        lines = self._collect_app_logs()
+        view = self._log_view
+        if isinstance(view, ExtractionTask):
+            lines, self._log_cursor = view.log_since(self._log_cursor)
+        elif view is not None:
             return
-        n = 0
-        try:
-            while True:
-                msg = self.logq.get_nowait()
-                n += 1
-                if n == 1:
-                    txt.configure(state='normal')
-                txt.insert('end', msg + '\n')
-        except queue.Empty:
-            pass
-        except Exception:
-            pass
-        if n:
+        if lines:
+            self._write_log('\n'.join(lines) + '\n')
+
+    def _show_task_log(self, view):
+        if view == self._log_view:
+            return
+        self._log_view = view
+        self._log_cursor = 0
+        if isinstance(view, ExtractionTask):
+            self._write_log('', replace=True)
+            self._drain_log()
+        elif view:
             try:
-                txt.see('end')
-                txt.configure(state='disabled')
-            except Exception:
-                pass
+                with open(view, 'rb') as stream:
+                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 1024 * 1024))
+                    content = stream.read().decode('utf-8', errors='replace')
+            except OSError:
+                content = ''
+            self._write_log(content, replace=True)
+        else:
+            self._collect_app_logs()
+            self._write_log('\n'.join(self._application_lines) + '\n', replace=True)
 
     def _pump(self):
-        """日志泵：每 120ms 取一次队列，永不自行终止"""
         self._pump_job = None
         self._pump_running = True
-        if self._closing:
-            if self._worker is not None and self._worker.is_alive():
-                self._pump_job = self.root.after(120, self._pump)
-            else:
+        try:
+            self._collect_finished_tasks()
+            if self._closing and not self._tasks:
                 self._close_window()
-            return
-        try:
+                return
             self._drain_log()
+            if self._tasks:
+                self._refresh_selected_task()
+                self._refresh_task_controls()
         except Exception:
-            pass
+            self._log('任务监控异常: %s' % traceback.format_exc(limit=3))
         try:
-            if self.done_ev.is_set() and self.result is not None:
-                self._finish(self.result)
-        except Exception:
-            try:
-                self._log('收尾处理异常: %s' % traceback.format_exc(limit=3))
-            except Exception:
-                pass
-        finally:
-            # 无论成功、异常还是弹窗，都要继续调度
-            try:
-                self._pump_job = self.root.after(120, self._pump)
-            except Exception:
-                self._pump_running = False
-
-    def _save_disk_log(self):
-        try:
-            logdir = self.passwords.dir / 'logs'
-            logdir.mkdir(parents=True, exist_ok=True)
-            fname = datetime.now().strftime('%Y%m%d_%H%M%S') + '.log'
-            (logdir / fname).write_text('\n'.join(self._disk_lines), encoding='utf-8')
-            return str(logdir / fname)
-        except Exception:
-            return None
+            self._pump_job = self.root.after(120, self._pump)
+        except (tk.TclError, RuntimeError):
+            self._pump_running = False
+        if not self._closing:
+            self.service.poll()
 
     def _browse_file(self):
-        fp = filedialog.askopenfilename(
-            title='选择任意文件',
+        paths = filedialog.askopenfilenames(
+            title='选择待解压文件', parent=self.root,
             filetypes=[('所有文件', '*.*'), ('压缩或加密文件', '*.zip *.rar *.7z *.enc *.pea')])
-        if fp:
-            self._load_file(fp)
+        if paths:
+            self._select_paths(paths)
 
     def _browse_dir(self):
         d = filedialog.askdirectory(title='选择输出文件夹')
@@ -4778,7 +5339,7 @@ class MainApp:
             self.outdir_hint.set(f'当前：{d}')
 
     def _load_file(self, fp, *, from_history=False):
-        if not fp or self.busy:
+        if not fp:
             return
         fp = os.path.abspath(fp)
         exists = os.path.isfile(fp)
@@ -4789,9 +5350,10 @@ class MainApp:
         fp = self.task_history.remember(fp)
         self.file_var.set(fp)
         result = self.task_history.result(fp)
-        self._show_task_result(result)
+        self._refresh_selected_task()
+        self._refresh_task_controls()
         if from_history:
-            if not exists:
+            if not exists and not result and not self.task_for(fp):
                 self.progress_label.set('源文件已移走')
             return
         if self.workspace is not None and new_source and not result:
@@ -4799,7 +5361,10 @@ class MainApp:
             self.workspace.scroll.canvas.yview_moveto(0)
         self._log('')
         self._log(f'文件: {os.path.basename(fp)}')
-        self._log(f'大小: {get_file_size_str(os.path.getsize(fp))}')
+        try:
+            self._log(f'大小: {get_file_size_str(os.path.getsize(fp))}')
+        except OSError:
+            pass
         self._log(f'路径: {fp}')
         t = sniff_header(fp)
         if t == 'pea' and os.name != 'nt':
@@ -4814,94 +5379,191 @@ class MainApp:
             self._log(f'文件头前16字节: {header_hex(fp)}')
             self._log('开头无签名 → 将按强制改名流程尝试')
 
+    def task_for(self, source):
+        return self._tasks.get(self._source_key(source)) if source else None
+
+    def _selected_task(self):
+        return self.task_for(self.file_var.get())
+
+    def _on_manual_source_edit(self, _event):
+        if self._draft_sources and self.file_var.get() != self._draft_sources[0]:
+            self._draft_sources = ()
+        self._refresh_selected_task()
+        self._refresh_task_controls()
+
     def _cancel(self):
-        """取消：立刻给反馈，并尽快结束引擎进程"""
-        if not self.busy:
-            return
-        if self.cancel_event.is_set():
-            self._log('已在取消中，请稍候（正在结束解压引擎）...')
-            return
-        self.cancel_event.set()
-        self._log('正在取消任务...')
-        self.progress_label.set('取消中...')
-        try:
-            self.file_progress_label.set('正在结束解压引擎...')
-        except Exception:
-            pass
-        try:
-            self.cancel_btn.configure(state='disabled')
-        except Exception:
-            pass
+        task = self._selected_task()
+        if task is not None:
+            task.cancel()
+            self._collect_finished_tasks()
+            self._refresh_selected_task()
+            self._refresh_task_controls()
 
     def _start(self):
-        self._ensure_pump()      # 万一 after 链意外断掉，这里兜一次
-        if self.busy or self._closing:
+        self._ensure_pump()
+        if self._closing:
             return
-        raw = self.file_var.get().strip()
-        if not raw:
-            messagebox.showwarning('未选文件', '请先选择或拖入文件。')
+        source = self.file_var.get().strip()
+        paths = self._draft_sources or ((os.path.abspath(source),) if source else ())
+        paths = [fp for fp in paths if not self.task_for(fp)]
+        if not paths:
+            if not source:
+                messagebox.showwarning('未选文件', '请先选择或拖入文件。', parent=self.root)
             return
-        fp = os.path.abspath(raw)
-        if not os.path.isfile(fp):
-            messagebox.showerror('错误', f'文件不存在:\n{fp}')
-            return
-        if not self.engine.available:
-            encrypted = sniff_header(fp) in DECRYPTION_LABELS
-            encrypted_suffix = Path(fp).suffix.lower().lstrip('.') in DECRYPTION_LABELS
-            if not encrypted and not encrypted_suffix:
-                messagebox.showwarning(
-                    '未选择引擎',
-                    '未检测到解压引擎。\n\n请安装 WinRAR / 7-Zip / Bandizip 任一种，'
-                    '或点"选择引擎..."手动指定。')
-                return
-
-        # 改动(FIX-C8)：层数框是 Radiobutton 但值可能被手改/记忆成非数字，
-        # int() 抛 ValueError 会让按钮回调崩在 GUI 线程（用户看到"点了没反应"）。
         try:
             n = max(1, min(LAYER_MAX, int(str(self.cnt.get() or 1).strip())))
-        except (ValueError, TypeError):
-            messagebox.showerror('错误', '解压层数无效，请选择 1~%d 之间的数字。' % LAYER_MAX)
+        except (ValueError, TypeError, tk.TclError):
+            messagebox.showerror('错误', '解压层数无效，请选择 1~%d 之间的数字。' % LAYER_MAX, parent=self.root)
             return
-        self._disk_lines.clear()
         self._save_active_layer_profile()
         self.settings.set('layers', n)
         self.settings.save()
         typed_pws = {row['idx']: row['pw'].get() or None for row in self.rows}
-
         modes = {row['idx']: (row['mode'].get(), row['ext'].get()) for row in self.rows}
-        outdir = self._resolve_outdir(fp)
+        options = dict(
+            passwords=self.passwords, ratio_hint=float(self.settings.get('ratio_hint') or 3.0),
+            keep_final=self.keep_final_var.get(), organize=self.organize_var.get(),
+            final_outdir=self.final_out_var.get().strip(), delete_final_jpg=self.delete_final_jpg_var.get(),
+            auto_open=self.auto_open_result_var.get(),
+        )
+        self._draft_sources = ()
+        for fp in paths:
+            engine = copy(self.engine)
+            engine.found = self.engine.found.copy()
+            task = ExtractionTask(fp, self._resolve_outdir(fp), n, typed_pws, modes, engine=engine, **options)
+            self._tasks[self._source_key(fp)] = task
+            self.task_history.begin(fp)
+        self._dispatch_tasks()
+        self._load_file(paths[0], from_history=True)
 
-        self.cancel_event.clear()
-        self.busy = True
-        self._refresh_password_count()
-        self.go_btn.configure(state='disabled')
-        self.cancel_btn.configure(state='normal')
-        self._active_source = fp
-        self.task_history.begin(fp)
-        self._cur_step = 0
-        self._cur_total = n
-        self._cur_status = '准备中'
-        self.progress_var.set(0)
-        self.progress_label.set('准备中...')
-        self.file_progress_var.set(0)
-        self.file_progress_label.set('')
-        self.done_ev.clear()
-        self.result = None
+    def _dispatch_tasks(self):
+        if self._closing:
+            return
+        slots = MAX_PARALLEL_TASKS - sum(task.thread is not None and task.result is None
+                                        for task in self._tasks.values())
+        for task in self._tasks.values():
+            if slots <= 0:
+                break
+            if task.thread is None and task.result is None:
+                task.start()
+                slots -= 1
 
-        self._log('')
-        self._log('=' * 62)
-        self._log(f'任务: {os.path.basename(fp)}（计划 {n} 层）')
-        self._log(f'输出根目录: {outdir}')
-        self._log('任务已在后台启动，界面可正常操作...')
+    def _collect_finished_tasks(self):
+        finished = [task for task in self._tasks.values() if task.result is not None]
+        pea_missing = False
+        for task in finished:
+            res = task.result
+            del self._tasks[self._source_key(task.source)]
+            self.task_history.finish(task.source, res)
+            if res['ok']:
+                self.settings.set('ratio_hint', task.ratio_hint)
+            if self._closing:
+                continue
+            pea_missing |= res.get('error_code') == ErrorCode.PEA_NOT_FOUND
+            if task.auto_open:
+                self._maybe_open_result(res)
+            if self.workspace is not None and self._source_key(task.source) == self._source_key(self.file_var.get()):
+                if res.get('password_layer'):
+                    self.workspace.focus_layer_password(res['password_layer'])
+                elif res.get('error'):
+                    self.workspace.toggle_logs(show=True)
+        self._dispatch_tasks()
+        if finished:
+            self.settings.save()
+            if not self._closing:
+                self._refresh_password_count()
+                self._refresh_selected_task()
+                self._refresh_task_controls()
+        if pea_missing and not self._pea_prompt_open:
+            self._pea_prompt_open = True
+            self.root.after_idle(self._show_peazip_task_prompt)
 
-        delete_final_jpg = bool(self.delete_final_jpg_var.get())
-        self._worker = threading.Thread(
-            target=self._work, args=(fp, outdir, n, typed_pws, modes, delete_final_jpg))
+    def _show_peazip_task_prompt(self):
+        try:
+            if not self._closing:
+                self._prompt_peazip_download()
+        finally:
+            self._pea_prompt_open = False
+
+    def _refresh_selected_task(self):
+        task = self._selected_task()
+        if task is not None:
+            step, overall, label, percent, detail = task.progress
+            self._cur_step = step
+            if task.cancel_event.is_set():
+                label = '取消中…'
+            for var, value in ((self.progress_var, overall), (self.progress_label, label),
+                               (self.file_progress_var, percent), (self.file_progress_label, detail)):
+                if var.get() != value:
+                    var.set(value)
+            self._show_task_log(task)
+        else:
+            self._cur_step = 0
+            res = self.task_history.result(self.file_var.get())
+            self._show_task_result(res)
+            self._show_task_log(res.get('log_path') if res else None)
+
+    def _task_marker(self, source, result):
+        task = self.task_for(source)
+        if task is not None:
+            if task.cancel_event.is_set():
+                return '取消中 '
+            if task.thread is None:
+                return '排队 '
+            return f'{task.progress[1]:.0f}% '
+        if not result:
+            return ''
+        if result.get('cancelled'):
+            return '已取消 '
+        if result.get('error') or result['ok'] < result['total'] or not result['total']:
+            return '未完成 '
+        return '已完成 '
+
+    def _refresh_task_controls(self):
+        task = self._selected_task()
+        source = self.file_var.get()
+        ready = bool(self._draft_sources or (not task and os.path.isfile(source)))
+        count = len(self._draft_sources)
+        show_count = count > 1 or (count == 1 and source != self._draft_sources[0])
+        self.go_btn.configure(text=f'解压已选 {count} 个文件' if show_count else '开始解压',
+                              state='normal' if ready else 'disabled')
+        self.cancel_btn.configure(state='normal' if task and not task.cancel_event.is_set() else 'disabled')
         if self.workspace is not None:
             self.workspace.update_history()
             self.workspace.update_actions()
             self.workspace.update_result()
-        self._worker.start()
+        elif self._compact_tasks is not None:
+            rows = self.task_history.ordered(include_results=True)
+            self._compact_sources = [path for path, _, _ in rows]
+            names = Counter(Path(path).name.casefold() for path in self._compact_sources)
+            values = [self._task_marker(path, res) + (path if names[Path(path).name.casefold()] > 1
+                      else Path(path).name) for path, _, res in rows]
+            if values != list(self._compact_tasks.cget('values')):
+                self._compact_tasks.configure(values=values)
+            if source in self._compact_sources:
+                self._compact_tasks.current(self._compact_sources.index(source))
+            else:
+                self._compact_tasks.set('')
+            self._compact_result.configure(state='normal' if self._selected_output() else 'disabled')
+
+    def _select_compact_task(self, _event):
+        index = self._compact_tasks.current()
+        if 0 <= index < len(self._compact_sources):
+            self._load_file(self._compact_sources[index], from_history=True)
+
+    def _selected_output(self):
+        result = self.task_history.result(self.file_var.get())
+        path = result.get('open_dir') if result else None
+        return path if path and os.path.isdir(path) else None
+
+    def _selected_error_code(self):
+        result = self.task_history.result(self.file_var.get())
+        return result.get('error_code') if result else None
+
+    def _open_selected_result(self):
+        path = self._selected_output()
+        if path:
+            open_folder(path)
 
     def _resolve_outdir(self, source_file):
         custom = self.outdir_var.get().strip()
@@ -4915,399 +5577,6 @@ class MainApp:
             return d
         return str(Path(source_file).parent)
 
-    def _ui_call(self, fn):
-        if not self._closing:
-            try:
-                self.root.after(0, fn)
-            except (tk.TclError, RuntimeError):
-                pass
-
-    def _update_progress(self, step, total, status):
-        self._cur_step, self._cur_total, self._cur_status = step, total, status
-        progress = (step - 1) / total * 100
-        self._ui_call(lambda: self.progress_var.set(progress))
-        self._ui_call(lambda: self.progress_label.set(f'第 {step}/{total} 层 — {status}'))
-
-    def _update_file_progress(self, percent, speed_str, status_str):
-        """文件级进度条 + 主进度条联动（所有解压引擎通用）
-
-        主进度条 = 已完成层数 + 当前层内的进度：
-          · 命令行引擎（UnRAR / Rar / 7z / bz）→ 引擎输出的真实百分比
-          · 图形界面引擎（WinRAR / Bandizip GUI）→ 输出体积估算百分比
-        无论用哪个引擎，主进度条都不会一直停在 0%。
-        """
-        try:
-            pct = max(0.0, min(100.0, float(percent or 0)))
-        except Exception:
-            pct = 0.0
-        self._ui_call(lambda: self.file_progress_var.set(pct))
-        self._ui_call(lambda: self.file_progress_label.set(status_str))
-        step = getattr(self, '_cur_step', 0)
-        total = getattr(self, '_cur_total', 0)
-        if step and total:
-            overall = ((step - 1) + pct / 100.0) / float(total) * 100.0
-            base = getattr(self, '_cur_status', '解压中')
-            self._ui_call(lambda: self.progress_var.set(overall))
-            self._ui_call(lambda: self.progress_label.set(
-                f'第 {step}/{total} 层 — {base} {pct:.0f}%'))
-
-    def _work(self, fp, outdir, n, typed_pws, modes, delete_final_jpg=False):
-        res = {'ok': 0, 'total': n, 'open_dir': None, 'error': None, 'cancelled': False}
-        try:
-            current = fp
-            current_fmt = sniff_header(fp)
-            layer_dirs = []          # 本次任务产生的各层产物目录
-            for idx in range(n):
-                if self.cancel_event.is_set():
-                    res['cancelled'] = True
-                    self._log('任务已取消。')
-                    break
-                step_i = idx + 1
-                mode, force_ext = modes.get(step_i, ('auto', 'zip'))
-                pw = typed_pws.get(step_i)
-                self._update_progress(step_i, n, '解压中...')
-                self._log('')
-                self._log(f'--- 第 {step_i}/{n} 层 ---  输入: {os.path.basename(current)}')
-                try:
-                    produced, out_layer = self._run_one_step(
-                        current, outdir, mode, force_ext, pw, step_i, current_fmt)
-                    res['ok'] += 1
-                    res['open_dir'] = out_layer
-                    self._log(f'  第{step_i}层成功，产物目录: {os.path.basename(out_layer)}')
-                    self._learn_ratio(current, out_layer)
-                    layer_dirs.append(out_layer)
-                    self._log(f'  产出 {len(produced)} 个文件:')
-                    for f in produced[:12]:
-                        self._log(f'    · {os.path.basename(f)}')
-                    if len(produced) > 12:
-                        self._log(f'    · 另 {len(produced)-12} 个...')
-                    if idx < n - 1:
-                        nxt = self._find_next_layer(produced)
-                        if nxt:
-                            current = nxt
-                            current_fmt = sniff_header(current)
-                            self._log(f'  下一层输入已切换为本层产物: {os.path.basename(nxt)}')
-                        else:
-                            self._log('  未发现下一层压缩数据 → 提前终止。')
-                            break
-                except AppError as e:
-                    if e.code == ErrorCode.CANCELLED:
-                        res['cancelled'] = True
-                        self._log('任务已取消。')
-                        break
-                    self._log(f'错误: {e}')
-                    res['error'] = str(e)
-                    res['error_code'] = e.code
-                    if e.code in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED):
-                        res['password_layer'] = step_i
-                    break
-                except Exception as e:
-                    self._log(f'错误: [未分类] {e}')
-                    res['error'] = str(e)
-                    break
-            # 任务跑完（含提前终止）后按设置清理中间层 / 整理最终输出
-            self._cleanup_layers(layer_dirs, res, outdir)
-            if res.get('open_dir'):
-                organized = self._organize_final_output(
-                    res['open_dir'], outdir, res, delete_jpg=delete_final_jpg)
-                if organized:
-                    res['open_dir'] = organized
-        except AppError as e:
-            res['error'] = str(e)
-            res['error_code'] = e.code
-            self._log(f'致命错误: {e}')
-        except Exception:
-            res['error'] = '未分类异常'
-            self._log('致命错误: ' + traceback.format_exc())
-        finally:
-            try:
-                self.settings.save()      # 保存学习到的压缩比等设置
-            except Exception:
-                pass
-            self._log('')
-            self._log('=' * 62)
-            if res['cancelled']:
-                self._log(f"结束: 用户取消（已完成 {res['ok']}/{n} 层）。")
-            else:
-                self._log(f"结束: {res['ok']}/{n} 层成功。")
-            log_path = self._save_disk_log()
-            if log_path:
-                self._log(f'日志已保存: {log_path}')
-            self.result = res
-            self.done_ev.set()
-
-
-    def _learn_ratio(self, archive, out_layer):
-        """记录本层实际压缩比，下次据此把 GUI 引擎的进度估算得更准"""
-        try:
-            if not archive or not os.path.isfile(archive):
-                return
-            arch_size = os.path.getsize(archive)
-            out_size = get_dir_size(out_layer)
-            if arch_size <= 0 or out_size <= 0:
-                return
-            ratio = max(0.2, min(50.0, out_size / float(arch_size)))
-            self.settings.set('ratio_hint', round(ratio, 2))
-        except Exception:
-            pass
-
-    def _find_next_layer(self, files):
-        if self.cancel_event.is_set():
-            return None
-        files = [f for f in files if not is_multipart_continuation(f)]
-        for f in files:
-            if is_multipart_first_volume(f) or Path(f).suffix.lower() in ARCHIVE_EXTS:
-                return f
-        for f in files:
-            if sniff_header(f):
-                return f
-        for f in files:
-            if self.cancel_event.is_set():
-                return None
-            if embedded_mp4_zip_offset(f) is not None:
-                return f
-        big = []
-        for f in files:
-            try:
-                size = os.path.getsize(f)
-            except OSError:
-                continue
-            if size >= 1024 * 1024:
-                big.append((size, f))
-        if big:
-            big.sort(key=lambda item: item[0], reverse=True)
-            for _, f in big[:3]:
-                if self.cancel_event.is_set():
-                    return None
-                hits = deep_scan(f, cancel_event=self.cancel_event)
-                if hits and Path(f).suffix.lower() == '.mp4':
-                    # PK 字节可能出现在普通视频数据里，要求 ZIP 中央目录真实存在。
-                    if all(fmt == 'zip' for fmt, _offset in hits) and not zipfile.is_zipfile(f):
-                        continue
-                if hits:
-                    return f
-        return None
-
-    def _run_one_step(self, filepath, outdir, mode, force_ext, pw, step_i, current_fmt):
-        if current_fmt in DECRYPTION_LABELS:
-            return self._decrypt_layer(filepath, outdir, pw, step_i, current_fmt)
-        if not current_fmt and Path(filepath).suffix.lower().lstrip('.') in DECRYPTION_LABELS:
-            raise AppError(ErrorCode.FILE_FORMAT_UNKNOWN, '未找到支持的加密封装文件头')
-        first_volume = is_multipart_first_volume(filepath)
-        if first_volume and (mode != 'force' or force_ext == first_volume):
-            return self._extract_layer(filepath, outdir, mode, force_ext, pw, step_i, first_volume)
-        if not current_fmt and (mode != 'force' or force_ext == 'zip'):
-            offset = embedded_mp4_zip_offset(filepath)
-            if offset is not None:
-                self._log(f'  MP4 内嵌 ZIP 已定位（偏移 {offset} 字节），正在提取压缩数据…')
-                with tempfile.TemporaryDirectory(prefix='.内嵌ZIP-', dir=outdir) as staging:
-                    staged = os.path.join(staging, Path(filepath).with_suffix('.zip').name)
-                    split_file(filepath, staged, offset, cancel_event=self.cancel_event)
-                    return self._extract_layer(staged, outdir, mode, force_ext, pw, step_i, 'zip')
-        return self._extract_layer(filepath, outdir, mode, force_ext, pw, step_i, current_fmt)
-
-    def _decrypt_layer(self, filepath, outdir, password, step, fmt):
-        label = DECRYPTION_LABELS[fmt]
-        candidates = [candidate for candidate in self.passwords.candidates_for(password) if candidate]
-        if not candidates and fmt != 'pea':
-            raise AppError(ErrorCode.PASSWORD_ENCRYPTED, f'请填写这一层的 {label} 解密密码')
-        attempts = candidates or [None]
-
-        stem = Path(filepath).stem or 'file'
-        if fmt == 'enc' and Path(stem).suffix.lower() == '.mp4':
-            stem = Path(stem).stem or 'file'
-        dest = unique_dirpath(outdir, f'{stem}_解压{step}')
-        self._log(f'  识别到 {label}，正在解密并校验完整性…')
-        status = f'{label} 解密中…'
-        if fmt == 'pea' and os.name != 'nt':
-            status = '如弹出 Pea 窗口，请在其中填写密码。'
-            self._log(f'  {status}')
-        self._update_file_progress(0, '', status)
-
-        def stage_input(source, staged):
-            try:
-                os.link(source, staged)
-            except OSError:
-                self._copy_file_cancellable(source, staged)
-
-        for index, candidate in enumerate(attempts, 1):
-            if self.cancel_event.is_set():
-                raise AppError(ErrorCode.CANCELLED)
-            if index == 2 and password:
-                self._log(f'  第{step}层 当前密码未能解密，正在按顺序尝试密码库中的其他密码。')
-            if candidate:
-                self._log(f'  第{step}层 尝试解密密码 {index}/{len(attempts)} …')
-            try:
-                files = decrypt_container(fmt, filepath, dest, candidate, self.cancel_event, stage_input)
-            except DecryptionError as exc:
-                if exc.kind == 'password_wrong' or (fmt == 'pea' and exc.kind in ('failed', 'empty')):
-                    # Pea 的失败退出码也可能表示容器损坏，保留原始诊断。
-                    code = ErrorCode.PASSWORD_WRONG if exc.kind == 'password_wrong' else ErrorCode.DECRYPTION_FAILED
-                    last_error = AppError(code, str(exc))
-                    continue
-                code = {
-                    'cancelled': ErrorCode.CANCELLED,
-                    'timeout': ErrorCode.EXTRACT_TIMEOUT,
-                    'password_required': ErrorCode.PASSWORD_ENCRYPTED,
-                    'pea_missing': ErrorCode.PEA_NOT_FOUND,
-                    'unsupported': ErrorCode.SSE_UNSUPPORTED,
-                    'start': ErrorCode.PROCESS_START_FAILED,
-                }.get(exc.kind, ErrorCode.DECRYPTION_FAILED)
-                raise AppError(code, str(exc)) from None
-            self.passwords.record_success(candidate)
-            self._update_file_progress(100, '', f'{label} 解密完成')
-            return files, dest
-        raise last_error
-
-    def _extract_layer(self, filepath, outdir, mode, force_ext, pw, step_i, current_fmt):
-        stem = Path(filepath).stem or 'file'
-        layer_dir = unique_dirpath(outdir, f"{stem}_解压{step_i}")
-        try:
-            os.makedirs(layer_dir)
-        except PermissionError:
-            raise AppError(ErrorCode.PERMISSION_DENIED, layer_dir)
-        self._log(f'  本层产物文件夹: {os.path.basename(layer_dir)}')
-
-        if self.cancel_event.is_set():
-            raise AppError(ErrorCode.CANCELLED)
-
-        head = is_multipart_first_volume(filepath) or sniff_header(filepath) or current_fmt
-        fmt = force_ext if mode == 'force' else head
-        if fmt in ('zip', 'rar', '7z'):
-            self._log(f'  使用 {fmt.upper()} 格式解压')
-            with self._prepare_archive(filepath, fmt, outdir, stem) as archive:
-                files = self._try_passwords(archive, layer_dir, pw, fmt=fmt, step=step_i)
-            return files, layer_dir
-
-        first = force_ext if force_ext in ('zip', 'rar', '7z') else 'zip'
-        order = [first] + [x for x in ('zip', 'rar', '7z') if x != first]
-        for fmt in order:
-            if self.cancel_event.is_set():
-                raise AppError(ErrorCode.CANCELLED)
-            try:
-                self._log(f'  文件头不是 zip/rar/7z → 以 .{fmt} 尝试解压')
-                with self._prepare_archive(filepath, fmt, outdir, stem) as archive:
-                    files = self._try_passwords(archive, layer_dir, pw, fmt=fmt, step=step_i)
-                return files, layer_dir
-            except _UnsafeExtractionOutput:
-                raise
-            except AppError as exc:
-                if exc.code in (ErrorCode.CANCELLED, ErrorCode.FILE_LOCKED, ErrorCode.PERMISSION_DENIED):
-                    raise
-                last_error = exc
-                self._log(f'    .{fmt} 尝试失败: {exc}')
-
-        self._log('  三种强制格式均失败 → 深度扫描文件内部...')
-        hits = deep_scan(filepath, cancel_event=self.cancel_event)
-        if self.cancel_event.is_set():
-            raise AppError(ErrorCode.CANCELLED)
-        password_error = None
-        for fmt, offset in hits[:3]:
-            try:
-                with tempfile.TemporaryDirectory(prefix='.切包-', dir=outdir) as tmp:
-                    cut = os.path.join(tmp, f'{stem}.{fmt}')
-                    self._log(f'  切出 {fmt.upper()} 数据（偏移 {offset} 字节）')
-                    split_file(filepath, cut, offset, cancel_event=self.cancel_event)
-                    files = self._try_passwords(cut, layer_dir, pw, fmt=fmt, step=step_i)
-                return files, layer_dir
-            except _UnsafeExtractionOutput:
-                raise
-            except AppError as exc:
-                if exc.code in (ErrorCode.CANCELLED, ErrorCode.FILE_LOCKED, ErrorCode.PERMISSION_DENIED):
-                    raise
-                if exc.code in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED):
-                    password_error = exc
-                last_error = exc
-                self._log(f'    偏移 {offset} 尝试失败: {exc}')
-        raise password_error or last_error
-
-    @contextmanager
-    def _prepare_archive(self, filepath, fmt, outdir, stem):
-        filepath = os.path.abspath(filepath)
-        fmt = fmt.lstrip('.').lower()
-        if Path(filepath).suffix.lower() == '.' + fmt or is_multipart_first_volume(filepath) == fmt:
-            yield filepath
-            return
-
-        # 每次使用独立的暂存名，失败、取消或完成时都清理。
-        with tempfile.TemporaryDirectory(prefix='.识别-', dir=outdir) as staging:
-            archive = os.path.join(staging, f'{stem}.{fmt}')
-            try:
-                os.link(filepath, archive)
-            except OSError:
-                try:
-                    self._copy_file_cancellable(filepath, archive)
-                except OSError as exc:
-                    if is_file_locked_error(exc):
-                        raise AppError(ErrorCode.FILE_LOCKED, filepath) from exc
-                    if isinstance(exc, PermissionError):
-                        raise AppError(ErrorCode.PERMISSION_DENIED, archive) from exc
-                    raise
-                self._log(f'  已暂存并更换扩展名: {os.path.basename(archive)}')
-            yield archive
-
-    def _try_passwords(self, archive, outdir, pw, fmt, step):
-        # v3.3: 进度监控对所有引擎都生效
-        #   · 命令行引擎 → 解析引擎输出的百分比
-        #   · 图形界面引擎 → 按输出体积增长估算
-        #   · ZIP 包 → 用中央目录里的解压后总大小做精确分母
-        archive_size = 0
-        try:
-            archive_size = os.path.getsize(archive)
-        except Exception:
-            pass
-
-        expected = estimate_uncompressed_size(archive)
-        if expected > 0:
-            self._log('  包内解压后总大小 %s → 进度条按精确百分比显示。'
-                      % get_file_size_str(expected))
-
-        monitor = ExtractProgressMonitor(
-            archive_size=archive_size,
-            outdir=outdir,
-            progress_cb=self._update_file_progress,
-            cancel_event=self.cancel_event,
-            expected_size=expected,
-            ratio_hint=float(self.settings.get('ratio_hint') or 3.0),
-        )
-
-        last_password_error = None
-        for index, p in enumerate(self.passwords.candidates_for(pw), 1):
-            if self.cancel_event.is_set():
-                raise AppError(ErrorCode.CANCELLED)
-            if index == 2 and pw:
-                self._log(f'  第{step}层 当前密码未能解压，正在按顺序尝试密码库中的其他密码。')
-            shown = ('*' * len(p)) if p else '(无密码)'
-            self._log(f'  第{step}层 尝试密码 {shown} ...')
-            monitor.reset_engine_percent()
-            monitor.start()
-            try:
-                try:
-                    files = self.engine.extract(
-                        archive, outdir, password=p, fmt=fmt,
-                        line_cb=lambda s: self._log('    ' + s),
-                        cancel_event=self.cancel_event, progress_monitor=monitor)
-                finally:
-                    monitor.stop()
-            except AppError as exc:
-                if exc.code not in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED,
-                                    ErrorCode.EXTRACT_NO_OUTPUT):
-                    raise
-                last_password_error = exc
-                self._ui_call(lambda: self.file_progress_var.set(0))
-                self._ui_call(lambda: self.file_progress_label.set(''))
-                continue
-
-            self._ui_call(lambda: self.file_progress_var.set(100))
-            self._ui_call(lambda: self.file_progress_label.set('解压完成 ✓'))
-            if p:
-                self.passwords.record_success(p)
-                self._log('  密码正确（已记入本层记忆）。')
-            return files
-        if last_password_error and last_password_error.code == ErrorCode.PASSWORD_ENCRYPTED:
-            raise last_password_error
-        raise AppError(ErrorCode.PASSWORD_WRONG, f'第{step}层所有密码均不正确')
-
     def _show_task_result(self, res):
         self.file_progress_var.set(0)
         self.file_progress_label.set('')
@@ -5317,6 +5586,8 @@ class MainApp:
         elif res.get('cancelled') or res.get('error'):
             self.progress_var.set(res['ok'] / max(1, res['total']) * 100)
             status = '已取消' if res.get('cancelled') else '解压失败'
+            if res.get('error_code') == ErrorCode.PEA_NOT_FOUND:
+                status = '需要安装 PeaZip'
             if res.get('password_layer'):
                 status = f"第 {res['password_layer']} 层需要核对密码"
         else:
@@ -5326,46 +5597,6 @@ class MainApp:
             if ok < total:
                 status += ' · 未发现下一层'
         self.progress_label.set(status)
-
-    def _finish(self, res):
-        self.busy = False
-        self._refresh_password_count()
-        self.go_btn.configure(state='normal')
-        self.cancel_btn.configure(state='disabled')
-        if self._active_source:
-            self.task_history.finish(self._active_source, res)
-        self._show_task_result(res)
-        pea_missing = res.get('error_code') == ErrorCode.PEA_NOT_FOUND
-        if self.workspace is not None:
-            self.workspace.update_history()
-            self.workspace.update_actions()
-            self.workspace.update_result()
-            if res.get('password_layer'):
-                self.workspace.focus_layer_password(res['password_layer'])
-            elif res.get('error'):
-                self.workspace.toggle_logs(show=True)
-        elif res.get('cancelled'):
-            self.progress_label.set('已取消')
-            messagebox.showinfo('取消', f'任务已取消（已完成 {res["ok"]}/{res["total"]} 层）。')
-        elif res['error']:
-            if not pea_missing:
-                self.progress_label.set('出错')
-                messagebox.showerror('错误', res['error'])
-        else:
-            ok = res['ok']
-            n = res['total']
-            if ok > 0:
-                self.progress_label.set('完成 ✓')
-                messagebox.showinfo('完成', f'解压完成：{ok}/{n} 层成功。\n产物目录：{res["open_dir"]}')
-            elif n > 0:
-                self.progress_label.set('失败')
-                messagebox.showwarning('未完成', '没有任何一层解压成功，请看日志。')
-        self._maybe_open_result(res)
-        self.result = None
-        self.done_ev.clear()
-        if pea_missing:
-            self.progress_label.set('需要安装 PeaZip')
-            self._prompt_peazip_download()
 
     def _prompt_peazip_download(self):
         if not messagebox.askyesno(
@@ -5385,16 +5616,14 @@ class MainApp:
 
     def _maybe_open_result(self, res):
         path = res.get('open_dir')
-        if (self.settings.get('auto_open_result') and not res.get('cancelled') and not res.get('error')
+        if (not res.get('cancelled') and not res.get('error')
                 and res['ok'] == res['total'] and res['total'] > 0 and path and os.path.isdir(path)):
             open_folder(path)
 
 
 def main():
     """程序入口：任何异常都写日志并弹窗提示，避免一打开就消失"""
-    initial = None
-    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
-        initial = sys.argv[1]
+    initial = [path for path in sys.argv[1:] if os.path.exists(path)]
 
     _write_startup_probe()
 

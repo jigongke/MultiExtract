@@ -16,7 +16,7 @@ from PyInstaller.utils.win32 import versioninfo
 
 ROOT = Path(__file__).resolve().parent
 NAME = '破壳解压'
-VERSION = '3.5.17'
+VERSION = '3.6.1'
 PRODUCT = f'{NAME}v{VERSION}'
 BOUNCY_CASTLE_VERSION = '2.7.0'
 BOUNCY_CASTLE_SHA256 = 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241'
@@ -92,7 +92,10 @@ def write_version(path):
 def main():
     parser = argparse.ArgumentParser(description='Build 破壳解压 for Windows')
     parser.add_argument('--onefile', action='store_true', help='包内附带运行库，生成独立 EXE')
-    mode = '--onefile' if parser.parse_args().onefile else '--onedir'
+    parser.add_argument('--service-url', default=os.environ.get('MULTIEXTRACT_SERVICE_URL', ''),
+                        help='反馈和更新服务的 HTTPS 地址')
+    args = parser.parse_args()
+    mode = '--onefile' if args.onefile else '--onedir'
     with tempfile.TemporaryDirectory(prefix='multiextract-build-') as temp:
         work = Path(temp)
         env = dict(os.environ, PYINSTALLER_CONFIG_DIR=str(work / 'cache'))
@@ -100,6 +103,11 @@ def main():
         native_sse = prepare_sse(work)
         version_file = work / 'version.txt'
         write_version(version_file)
+        service_data = []
+        if args.service_url:
+            service_config = work / 'service-url.txt'
+            service_config.write_text(args.service_url, encoding='utf-8')
+            service_data = ['--add-data', f'{service_config}{os.pathsep}.']
         subprocess.run([
             sys.executable, '-m', 'PyInstaller', mode, '--windowed', '--noupx',
             '--name', PRODUCT, '--distpath', str(ROOT / 'dist'),
@@ -108,6 +116,7 @@ def main():
             '--version-file', str(version_file),
             '--add-data', f'{ROOT / "assets"}{os.pathsep}assets',
             '--add-data', f'{native_sse}{os.pathsep}sse/native',
+            *service_data,
             str(ROOT / 'multiextract.py'),
         ], cwd=ROOT, env=env, check=True)
 
