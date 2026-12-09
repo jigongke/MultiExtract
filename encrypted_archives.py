@@ -2,9 +2,11 @@
 
 import ntpath
 import os
+from queue import Empty, SimpleQueue
 import shutil
 import stat
 import subprocess
+from threading import Thread
 import time
 import zipfile
 import zlib
@@ -105,10 +107,21 @@ def _sse_command(source):
     raise DecryptionError("missing", "未找到 .enc 解密组件，请重新下载程序")
 
 
-def _extract_sse_zip(archive, output, stop_event):
+def _format_sse_progress(label, done, total, elapsed):
+    speed = f'{done / (1024 * 1024 * elapsed):.1f} MiB/s' if elapsed >= 0.25 else ''
+    return speed, (f'{speed} · ' if speed else '') + f'{label} {done / total:.0%}'
+
+
+def _extract_sse_zip(archive, output, stop_event, progress_cb=None):
+    if progress_cb:
+        progress_cb(88, '', '完整性已验证，正在提取文件…')
     try:
         with zipfile.ZipFile(archive) as package:
-            for member in package.infolist():
+            members = package.infolist()
+            total = sum(member.file_size for member in members)
+            done = 0
+            started = last = time.monotonic()
+            for member in members:
                 name = member.orig_filename
                 parts = (name[:-1] if member.is_dir() else name).split("/")
                 kind = stat.S_IFMT(member.external_attr >> 16)
@@ -127,41 +140,83 @@ def _extract_sse_zip(archive, output, stop_event):
                         if stop_event.is_set():
                             raise DecryptionError("cancelled", "用户取消操作")
                         dst.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if progress_cb and now - last >= 0.25:
+                            speed, label = _format_sse_progress('ENC 提取', done, total, now - started)
+                            progress_cb(88 + 11 * done / total, speed, label)
+                            last = now
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
         raise DecryptionError("failed", "无法提取已验证的 .enc 内容，请检查文件格式和可用磁盘空间") from exc
 
 
-def _run_decryptor(args, fmt, cwd, env, stop_event, timeout):
+def _read_decryptor_progress(stream, messages):
+    with stream:
+        for line in stream:
+            messages.put(line)
+
+
+def _drain_decryptor_progress(messages, progress_cb):
+    while True:
+        try:
+            parts = messages.get_nowait().split()
+        except Empty:
+            return
+        if parts == [b'KEY']:
+            progress_cb(0, '', 'ENC 密钥派生中…')
+        elif len(parts) == 4 and parts[0] == b'DATA' and all(x.isdigit() for x in parts[1:]):
+            done, total, ms = map(int, parts[1:])
+            if 0 <= done <= total and total > 0:
+                speed, label = _format_sse_progress('ENC 解密与校验', done, total, ms / 1000)
+                progress_cb(87 * done / total, speed, label)
+
+
+def _run_decryptor(args, fmt, cwd, env, stop_event, timeout, progress_cb=None):
     if stop_event.is_set():
         raise DecryptionError("cancelled", "用户取消操作")
     try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if fmt == "enc":
+            flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
         proc = subprocess.Popen(
             args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            stdout=subprocess.PIPE if progress_cb else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=flags,
         )
     except OSError as exc:
         # Do not expose child process arguments in user-facing exceptions.
         raise DecryptionError("start", f"无法启动 {DECRYPTION_LABELS[fmt]}（系统错误 {exc.errno}）") from None
     deadline = time.monotonic() + timeout
+    reader = None
     try:
+        if progress_cb:
+            messages = SimpleQueue()
+            reader = Thread(target=_read_decryptor_progress, args=(proc.stdout, messages), daemon=True)
+            reader.start()
         while True:
             if stop_event.is_set():
                 raise DecryptionError("cancelled", "用户取消操作")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DecryptionError("timeout", f"{DECRYPTION_LABELS[fmt]} 解密超时")
+            if progress_cb:
+                _drain_decryptor_progress(messages, progress_cb)
             try:
-                return proc.wait(timeout=min(0.25, remaining))
+                code = proc.wait(timeout=min(0.25, remaining))
             except subprocess.TimeoutExpired:
                 continue
+            if reader:
+                reader.join()
+                _drain_decryptor_progress(messages, progress_cb)
+            return code
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
 
 
-def decrypt_container(fmt, source, destination, password, stop_event, stage_input, timeout=3 * 60 * 60):
+def decrypt_container(fmt, source, destination, password, stop_event, stage_input, timeout=3 * 60 * 60,
+                      *, progress_cb=None):
     """Decrypt in a private staging directory and publish only verified output."""
     source = Path(source).resolve()
     destination = Path(destination).absolute()
@@ -205,7 +260,8 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
             except PeaInteractionError as exc:
                 raise DecryptionError(exc.kind, str(exc)) from None
         else:
-            code = _run_decryptor(args, fmt, staging, env, stop_event, timeout)
+            callback = progress_cb if native_sse else None
+            code = _run_decryptor(args, fmt, staging, env, stop_event, timeout, progress_cb=callback)
         if stop_event.is_set():
             raise DecryptionError("cancelled", "用户取消操作")
         if fmt == "pea" and code in (-4, 0xFFFFFFFC):
@@ -221,7 +277,7 @@ def decrypt_container(fmt, source, destination, password, stop_event, stage_inpu
         if code != 0:
             raise DecryptionError("failed", f"{DECRYPTION_LABELS[fmt]} 解密未成功（退出码 {code}）")
         if native_sse:
-            _extract_sse_zip(archive, output, stop_event)
+            _extract_sse_zip(archive, output, stop_event, progress_cb)
 
         if output.is_symlink() or output.is_junction():
             raise DecryptionError("failed", "解密工具输出目录无效")

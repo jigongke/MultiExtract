@@ -417,6 +417,7 @@ class Workspace:
         log_controls.pack(fill="x")
         ttk.Label(log_controls, text="任务日志", style="Step.TLabel").pack(side="left")
         action(log_controls, "清空显示", app._clear_log).pack(side="right")
+        action(log_controls, "导出日志", app._export_log).pack(side="right", padx=(5, 0))
         action(log_controls, "清理已保存日志", app._delete_saved_logs).pack(side="right", padx=5)
         app._mk_log_text(self.logs, height=9, wrap_frame=False)
         self.scroll.bind_wheel()

@@ -1,7 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Digests;
 using Org.BouncyCastle.Crypto.Engines;
@@ -17,6 +19,7 @@ internal static class SseDecrypt
     private const int CheckSize = 32;
     private const int TagSize = 32;
     private const int RecoveryTrailerSize = 88;
+    private const int ParallelBlowfishMinimumSize = 32 * 1024 * 1024;
     private const string PasswordVariable = "_MULTIEXTRACT_SSE_PASSPHRASE";
     private static readonly int[] KeySizes = { 32, 32, 32, 32, 32, 32, 56, 128, 64 };
     private static readonly int[] C4 = { 7, 2, 0, 8 };
@@ -30,7 +33,8 @@ internal static class SseDecrypt
 
         try
         {
-            using (var input = new FileStream(args[0], FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var input = new FileStream(args[0], FileMode.Open, FileAccess.Read, FileShare.Read,
+                                              65536, FileOptions.SequentialScan))
             {
                 int result = Decrypt(input, args[1], password, true);
                 // Desktop SSE also processes a paired low surrogate on its own.
@@ -73,6 +77,7 @@ internal static class SseDecrypt
         var memory = 10240 << (header[7] >> 4);
         if (iterations > 2048 || memory > 262144) return 4;
 
+        Console.WriteLine("KEY");
         byte[] salt = Read(input, SaltSize);
         byte[] passwordBytes = EncodePassword(password, desktopEncoding);
         byte[] initial = Derive(new SkeinDigest(1024, 1024), passwordBytes, "memorySalt", "memoryInfo", 256);
@@ -88,6 +93,10 @@ internal static class SseDecrypt
         Array.Clear(passwordBytes, 0, passwordBytes.Length);
         Array.Clear(initial, 0, initial.Length);
         Array.Clear(stretched, 0, stretched.Length);
+        int workers = Math.Min(4, Math.Max(1, Environment.ProcessorCount / 2));
+        KeyParameter blowfishKey = (header[6] == 3 || header[6] == 6)
+            && input.Length >= ParallelBlowfishMinimumSize && workers > 1
+            ? new KeyParameter(cipherKey) : null;
         var ciphers = new SicBlockCipher[engines.Length];
         int keyOffset = 0, nonceOffset = 0;
         for (int i = 0; i < ciphers.Length; i++)
@@ -125,38 +134,69 @@ internal static class SseDecrypt
             mac.BlockUpdate(part, 0, part.Length);
 
         long archiveStart = input.Position;
-        long archiveEnd = input.Length - TagSize;
-        var ciphertext = new byte[65536];
-        while (input.Position < archiveEnd)
-        {
-            int count = (int)Math.Min(ciphertext.Length, archiveEnd - input.Position);
-            Fill(input, ciphertext, count);
-            mac.BlockUpdate(ciphertext, 0, count);
-        }
-
-        byte[] computed = new byte[TagSize];
-        mac.DoFinal(computed, 0);
-        if (!Arrays.FixedTimeEquals(computed, Read(input, TagSize))) return 6;
-
-        // An optional plain recovery container participates in the MAC, not the CTR stream.
-        if (!legacyMac) archiveEnd = PayloadEnd(input, archiveStart, archiveEnd);
+        long macStart = input.Length - TagSize;
+        // The optional plain recovery bytes participate in the MAC only.
+        long archiveEnd = legacyMac ? macStart : PayloadEnd(input, archiveStart, macStart);
         if (archiveEnd < 0) return 6;
+        input.Position = archiveStart;
 
-        foreach (var cipher in ciphers) cipher.Reset();
-        input.Position = archiveStart - CheckSize;
-        int skip = CheckSize;
-        using (var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        // Keep unauthenticated plaintext in the caller's private staging directory.
+        // The caller opens the ZIP only after this process confirms the MAC.
+        var blowfish = blowfishKey == null ? null : new ParallelBlowfishCtr(blowfishKey, nonce, workers);
+        var ciphertext = new byte[blowfish == null ? 65536 : blowfish.BufferSize];
+        long total = macStart - archiveStart;
+        var timer = Stopwatch.StartNew();
+        long reportedAt = 0;
+        bool verified = false;
+        var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                    65536, FileOptions.SequentialScan);
+        try
         {
-            while (input.Position < archiveEnd)
+            using (output)
             {
-                int count = (int)Math.Min(ciphertext.Length, archiveEnd - input.Position);
-                Fill(input, ciphertext, count);
-                Transform(ciphers, ciphertext, count);
-                output.Write(ciphertext, skip, count - skip);
-                skip = 0;
+                // Rewind the CTR state: the 32-byte password check may end inside a cipher block.
+                foreach (var cipher in ciphers) cipher.Reset();
+                long ctrStart = archiveStart - CheckSize;
+                input.Position = ctrStart;
+                int skip = CheckSize;
+                while (input.Position < macStart)
+                {
+                    bool decrypt = input.Position < archiveEnd;
+                    long limit = decrypt ? archiveEnd : macStart;
+                    long streamOffset = input.Position - ctrStart;
+                    int count = (int)Math.Min(ciphertext.Length, limit - input.Position);
+                    Fill(input, ciphertext, count);
+                    mac.BlockUpdate(ciphertext, skip, count - skip);
+                    if (decrypt)
+                    {
+                        if (blowfish == null)
+                        {
+                            Transform(ciphers, ciphertext, count);
+                            output.Write(ciphertext, skip, count - skip);
+                        }
+                        else
+                            ciphertext = blowfish.Queue(ciphertext, count, skip, streamOffset, output);
+                    }
+                    skip = 0;
+                    long elapsed = timer.ElapsedMilliseconds;
+                    if (elapsed - reportedAt >= 250 || input.Position == macStart)
+                    {
+                        Console.WriteLine("DATA {0} {1} {2}", input.Position - archiveStart, total, elapsed);
+                        reportedAt = elapsed;
+                    }
+                }
+                if (blowfish != null) blowfish.Finish(output);
+                byte[] computed = new byte[TagSize];
+                mac.DoFinal(computed, 0);
+                if (!Arrays.FixedTimeEquals(computed, Read(input, TagSize))) return 6;
             }
+            verified = true;
+            return 0;
         }
-        return 0;
+        finally
+        {
+            if (!verified) File.Delete(outputPath);
+        }
     }
 
     private static IBlockCipher CreateEngine(int algorithm)
@@ -183,6 +223,84 @@ internal static class SseDecrypt
         {
             int blockSize = cipher.GetBlockSize();
             for (int offset = 0; offset < count; offset += blockSize)
+                cipher.ProcessBlock(data, offset, data, offset);
+        }
+    }
+
+    // The existing SIC implementation handles each range. Only the starting counter differs.
+    // Ranges line up on cipher blocks and use independent cipher instances and byte slices.
+    private sealed class ParallelBlowfishCtr
+    {
+        private const int BlockSize = 8;
+        private const int RangeSize = 512 * 1024;
+        private readonly byte[] nonce;
+        private readonly SicBlockCipher[] ciphers;
+        private readonly ParallelOptions options;
+        private byte[] pendingBuffer;
+        private Task pending;
+        private int pendingSkip, pendingCount;
+
+        public ParallelBlowfishCtr(KeyParameter key, byte[] nonce, int workers)
+        {
+            this.nonce = nonce;
+            ciphers = new SicBlockCipher[workers];
+            options = new ParallelOptions { MaxDegreeOfParallelism = workers };
+            pendingBuffer = new byte[BufferSize];
+            for (int i = 0; i < workers; i++)
+            {
+                ciphers[i] = new SicBlockCipher(new BlowfishEngine());
+                ciphers[i].Init(false, new ParametersWithIV(key, nonce));
+            }
+        }
+
+        public int BufferSize { get { return ciphers.Length * RangeSize; } }
+
+        // Read and authenticate the next buffer while workers decrypt the current one.
+        // The caller thread writes each completed buffer in input order.
+        public byte[] Queue(byte[] data, int count, int skip, long streamOffset, Stream output)
+        {
+            if (pending != null) pending.GetAwaiter().GetResult();
+            byte[] ready = pendingBuffer;
+            int readySkip = pendingSkip, readyCount = pendingCount;
+            pending = Task.Run(() => Transform(data, count, streamOffset));
+            pendingBuffer = data;
+            pendingSkip = skip;
+            pendingCount = count - skip;
+            if (readyCount > 0) output.Write(ready, readySkip, readyCount);
+            return ready;
+        }
+
+        public void Finish(Stream output)
+        {
+            if (pending == null) return;
+            pending.GetAwaiter().GetResult();
+            output.Write(pendingBuffer, pendingSkip, pendingCount);
+        }
+
+        private void Transform(byte[] data, int count, long streamOffset)
+        {
+            int ranges = (count + RangeSize - 1) / RangeSize;
+            if (ranges == 1)
+                TransformRange(data, count, streamOffset, 0);
+            else
+                Parallel.For(0, ranges, options, lane => TransformRange(data, count, streamOffset, lane));
+        }
+
+        private void TransformRange(byte[] data, int count, long streamOffset, int lane)
+        {
+            int start = lane * RangeSize;
+            int end = Math.Min(count, start + RangeSize);
+            long blocks = (streamOffset + start) / BlockSize;
+            var counter = (byte[])nonce.Clone();
+            for (int i = counter.Length - 1; i >= 0 && blocks != 0; i--)
+            {
+                blocks += counter[i];
+                counter[i] = (byte)blocks;
+                blocks >>= 8;
+            }
+            var cipher = ciphers[lane];
+            cipher.Init(false, new ParametersWithIV(null, counter));
+            for (int offset = start; offset < end; offset += BlockSize)
                 cipher.ProcessBlock(data, offset, data, offset);
         }
     }

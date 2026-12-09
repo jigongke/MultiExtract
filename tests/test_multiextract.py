@@ -365,23 +365,27 @@ class SseTests(WorkspaceTest):
         destination = self.directory / 'result'
         stage_input = Mock()
 
-        def run(args, fmt, cwd, env, stop_event, timeout):
+        def run(args, fmt, cwd, env, stop_event, timeout, *, progress_cb):
             self.assertEqual(args[:2], [str(helper), str(source)])
             self.assertNotIn('fixture-password', args)
             self.assertEqual(env[encrypted_archives.SSE_PASSWORD_ENV], 'fixture-password')
+            progress_cb(0, '', 'ENC 密钥派生中…')
             with zipfile.ZipFile(args[2], 'w') as payload:
                 payload.writestr('folder/content.txt', 'verified contents')
             return 0
 
+        progress = Mock()
         with (patch.object(encrypted_archives, 'SSE_ASSETS', assets),
               patch.object(encrypted_archives, '_java_executable') as java,
               patch.object(encrypted_archives, '_run_decryptor', side_effect=run)):
             files = encrypted_archives.decrypt_container('enc', source, destination, 'fixture-password',
-                                                         threading.Event(), stage_input)
+                                                         threading.Event(), stage_input, progress_cb=progress)
             java.assert_not_called()
         stage_input.assert_not_called()
         self.assertEqual(files, [str(destination / 'folder' / 'content.txt')])
         self.assertEqual(Path(files[0]).read_text(), 'verified contents')
+        self.assertEqual(progress.call_args_list, [call(0, '', 'ENC 密钥派生中…'),
+                                                   call(88, '', '完整性已验证，正在提取文件…')])
 
     @unittest.skipUnless(os.name == 'nt', 'bundled S.S.E. backend is Windows-specific')
     def test_bundled_v4_decryptor_reports_unsupported_variant(self):
@@ -536,7 +540,6 @@ class PasswordAndHistoryTests(WorkspaceTest):
         source = self.file('sample.pea', b'\xea\x01' + b'\0' * 10 + b'POD\0')
         app = self.extraction(source)
         app.passwords.candidates_for.return_value = [None]
-        app._save_disk_log = Mock(return_value=None)
         with patch('encrypted_archives._pea_executable', return_value=None):
             app._work()
         self.assertEqual(app.result['error_code'], mx.ErrorCode.PEA_NOT_FOUND)
@@ -1153,7 +1156,17 @@ class InterfaceAndPackagingTests(WorkspaceTest):
             app._collect_finished_tasks()
         self.assertFalse(app.busy)
         results = [app.task_history.result(source) for source in sources]
-        self.assertEqual(len({result['log_path'] for result in results}), 4)
+        self.assertTrue(all('log_path' not in result for result in results))
+        self.assertFalse((app.passwords.dir / 'logs').exists())
+        app._load_file(sources[0], from_history=True)
+        exported = self.directory / 'manual.log'
+        with patch.object(mx.filedialog, 'asksaveasfilename', side_effect=['', str(exported)]):
+            app._export_log()
+            self.assertFalse(exported.exists())
+            app._export_log()
+        report = exported.read_text(encoding='utf-8')
+        self.assertIn('    first', report)
+        self.assertNotIn('    second', report)
         self.assertEqual((moved / 'result.txt').read_text(), 'first')
         for result, content in zip(results[2:], ('third', 'appended')):
             result_dir = Path(result['open_dir'])

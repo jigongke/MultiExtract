@@ -15,7 +15,7 @@ v3.4 新增：
   🔧 取消全面加固：立即反馈、按 PID 结束进程树、各阶段都响应取消
   🔧 解压完成判定改为实时监测硬判定，未完成绝不进入下一层
   🔧 网络盘打包：工作目录与产物留在本机磁盘，构建后自动回拷
-  🔧 启动崩溃兜底：写 crash.log 并弹窗，不再"一闪而过"无任何提示
+  🔧 启动崩溃兜底：弹窗提示并提供诊断导出
 
 v3.3（历史）：
   ✨ 主题模式 / 自定义背景图 / 字体设置 / 设置窗口实时预览
@@ -35,6 +35,7 @@ from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from typing import Optional, List, Tuple, Set, Callable
 
@@ -68,12 +69,14 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.6.1"
+APP_VERSION = "3.6.2"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
 ARCHIVE_EXTS = ('.zip', '.rar', '.7z')
 MAX_PARALLEL_TASKS = 2
+TASK_LOG_LINES = 4000
+RECENT_TASK_LOGS = 50
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PEAZIP_DOWNLOAD_URL = 'https://peazip.github.io/peazip-64bit.html' if os.name == 'nt' else 'https://peazip.github.io/'
 
@@ -2261,7 +2264,7 @@ class SettingsWindow:
             '【配置文件】\n'
             '  %%APPDATA%%\\MultiExtract\\config.json   主题 / 字体 / 引擎设置\n'
             '  %%APPDATA%%\\MultiExtract\\password_vault.json  密码历史 / 层数预设（DPAPI 加密）\n'
-            '  %%APPDATA%%\\MultiExtract\\logs\\          运行日志\n'
+            '  任务日志保存在本次会话中，可在运行日志面板导出。\n'
         ) % (APP_TITLE, APP_VERSION)
         txt.insert('end', about)
         txt.configure(state='disabled')
@@ -3058,91 +3061,37 @@ def self_dir():
         return Path(os.getcwd())
 
 
-def pick_work_dir(hint=''):
-    r"""挑一个用于写日志的目录
-
-    网络磁盘上的目录可能不可写（权限 / 只读共享），此时退回到
-    %%LOCALAPPDATA%%\MultiExtract，保证日志一定能落盘。
-    """
-    cands = []
-    if hint:
-        cands.append(Path(hint))
-    cands.append(self_dir())
-    cands.append(Path(os.getcwd()))
+def save_log(parent, content, filename):
+    target = filedialog.asksaveasfilename(
+        parent=parent, title='导出日志', initialfile=filename, defaultextension='.log',
+        filetypes=[('日志文件', '*.log'), ('文本文件', '*.txt'), ('所有文件', '*.*')])
+    if not target:
+        return
     try:
-        cands.append(app_data_dir())
-    except Exception:
-        pass
-    for c in cands:
-        try:
-            c.mkdir(parents=True, exist_ok=True)
-            probe = c / '.mx_write_test'
-            probe.write_text('x', encoding='utf-8')
-            probe.unlink()
-            return c
-        except Exception:
-            continue
-    return Path(os.getcwd())
+        Path(target).write_text(content.rstrip('\n') + '\n', encoding='utf-8', errors='replace')
+    except OSError as exc:
+        messagebox.showerror('导出日志失败', str(exc), parent=parent)
 
 
-# ============================================================
-#  十、启动保护 / 崩溃日志（v3.3.1 新增）
-# ============================================================
-def log_dir():
-    r"""日志目录：%APPDATA%\MultiExtract\logs"""
-    d = app_data_dir() / 'logs'
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
-    return d
-
-
-def write_crash_log(exc_text, extra=''):
-    r"""把崩溃信息写到固定文件，windowed（无控制台）模式下也能事后排查
-
-    优先写在程序所在目录（网络磁盘也能直接看到）；
-    目录不可写时自动退回 %%LOCALAPPDATA%%\MultiExtract。
-    """
-    try:
-        path = pick_work_dir() / 'crash.log'
-        with open(path, 'a', encoding='utf-8', errors='replace') as f:
-            f.write('=' * 60 + '\n')
-            f.write(time.strftime('%Y-%m-%d %H:%M:%S') + '\n')
-            f.write('version : %s\n' % APP_VERSION)
-            f.write('frozen  : %s\n' % getattr(sys, 'frozen', False))
-            f.write('exe     : %s\n' % sys.executable)
-            f.write('cwd     : %s\n' % os.getcwd())
-            f.write('python  : %s\n' % sys.version.replace('\n', ' '))
-            try:
-                f.write('netpath : %s\n' % is_network_path(self_dir()))
-            except Exception:
-                pass
-            if extra:
-                f.write('extra   : %s\n' % extra)
-            f.write('-' * 60 + '\n')
-            f.write(exc_text)
-            if not exc_text.endswith('\n'):
-                f.write('\n')
-        return str(path)
-    except Exception:
-        return None
-
-
-def show_fatal(title, message):
+def show_fatal(title, message, details):
     """尽量把错误显示出来：先弹窗，失败再尝试控制台"""
     try:
         import tkinter as _tk
         from tkinter import messagebox as _mb
         r = _tk.Tk()
         r.withdraw()
-        _mb.showerror(title, message)
-        r.destroy()
+        try:
+            if _mb.askyesno(title, f'{message}\n\n是否导出诊断日志？',
+                            icon='error', parent=r, default=_mb.NO):
+                save_log(r, f'MultiExtract {APP_VERSION}\n{message}\n\n{details}',
+                         'MultiExtract-diagnostic.log')
+        finally:
+            r.destroy()
         return True
     except Exception:
         pass
     try:
-        sys.stderr.write('\n[FATAL] %s\n%s\n' % (title, message))
+        sys.stderr.write('\n[FATAL] %s\n%s\n%s\n' % (title, message, details))
         sys.stderr.flush()
     except Exception:
         pass
@@ -3178,18 +3127,6 @@ def diagnose_environment():
     return problems
 
 
-def _write_startup_probe():
-    """启动探针：记录每次启动，便于判断到底有没有跑起来"""
-    try:
-        path = pick_work_dir() / 'startup.log'
-        with open(path, 'a', encoding='utf-8', errors='replace') as f:
-            f.write('%s  start  frozen=%s  exe=%s\n'
-                    % (time.strftime('%Y-%m-%d %H:%M:%S'),
-                       getattr(sys, 'frozen', False), sys.executable))
-    except Exception:
-        pass
-
-
 # ============================================================
 #  十一、主界面
 # ============================================================
@@ -3207,7 +3144,8 @@ class ExtractionTask:
         self.thread = None
         self.result = None
         self._state_lock = threading.Lock()
-        self._lines = []
+        self._lines = deque(maxlen=TASK_LOG_LINES)
+        self._line_count = 0
         self._status = ''
         self.progress = (0, 0., '等待解压', 0., '')
 
@@ -3219,7 +3157,7 @@ class ExtractionTask:
             self.thread.start()
         except RuntimeError as exc:
             self._log(f'无法启动任务：{exc}')
-            self.result = {'ok': 0, 'total': self.layers, 'error': str(exc), 'log_path': self._save_disk_log()}
+            self.result = {'ok': 0, 'total': self.layers, 'error': str(exc)}
 
     def cancel(self):
         if self.result is not None or self.cancel_event.is_set():
@@ -3233,31 +3171,12 @@ class ExtractionTask:
     def _log(self, line):
         with self._state_lock:
             self._lines.append(line)
+            self._line_count += 1
 
     def log_since(self, cursor):
         with self._state_lock:
-            return self._lines[cursor:], len(self._lines)
-
-    def _save_disk_log(self):
-        pending = None
-        try:
-            logdir = self.passwords.dir / 'logs'
-            logdir.mkdir(parents=True, exist_ok=True)
-            lines, _ = self.log_since(0)
-            prefix = datetime.now().strftime('%Y%m%d_%H%M%S_')
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=logdir,
-                                             prefix=prefix, suffix='.tmp', delete=False) as stream:
-                pending = Path(stream.name)
-                stream.write('\n'.join(lines))
-            return str(pending.replace(pending.with_suffix('.log')))
-        except OSError:
-            return None
-        finally:
-            if pending:
-                try:
-                    pending.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            offset = max(0, cursor - (self._line_count - len(self._lines)))
+            return list(islice(self._lines, offset, None)), self._line_count
 
     def _update_progress(self, step, total, status):
         with self._state_lock:
@@ -3575,9 +3494,6 @@ class ExtractionTask:
                 self._log(f"结束: 用户取消（已完成 {res['ok']}/{n} 层）。")
             else:
                 self._log(f"结束: {res['ok']}/{n} 层成功。")
-            log_path = self._save_disk_log()
-            if log_path:
-                res['log_path'] = log_path
             self.result = res
 
 
@@ -3682,7 +3598,8 @@ class ExtractionTask:
             if candidate:
                 self._log(f'  第{step}层 尝试解密密码 {index}/{len(attempts)} …')
             try:
-                files = decrypt_container(fmt, filepath, dest, candidate, self.cancel_event, stage_input)
+                files = decrypt_container(fmt, filepath, dest, candidate, self.cancel_event, stage_input,
+                                          progress_cb=self._update_file_progress if fmt == 'enc' else None)
             except DecryptionError as exc:
                 if exc.kind == 'password_wrong' or (fmt == 'pea' and exc.kind in ('failed', 'empty')):
                     # Pea 的失败退出码也可能表示容器损坏，保留原始诊断。
@@ -3865,6 +3782,7 @@ class MainApp:
         self._tasks = {}
         self._draft_sources = ()
         self._application_lines = deque(maxlen=300)
+        self._completed_logs = OrderedDict()
         self._log_view = None
         self._log_cursor = 0
         self._pea_prompt_open = False
@@ -4760,6 +4678,7 @@ class MainApp:
         log_actions = ttk.Frame(self._drawer_log)
         log_actions.pack(fill='x', pady=(0, 4))
         ttk.Button(log_actions, text='清理已保存日志', command=self._delete_saved_logs).pack(side='right')
+        ttk.Button(log_actions, text='导出日志', command=self._export_log).pack(side='right', padx=5)
         self._mk_log_text(self._drawer_log, height=8, wrap_frame=False)
 
         # 按当前抽屉状态决定是否 pack
@@ -5207,6 +5126,25 @@ class MainApp:
             _, self._log_cursor = self._log_view.log_since(self._log_cursor)
         self._write_log('', replace=True)
 
+    def _export_log(self):
+        view = self._log_view
+        if isinstance(view, ExtractionTask):
+            lines, _ = view.log_since(0)
+            content = '\n'.join(lines)
+        elif isinstance(view, tuple):
+            content = '\n'.join(view)
+        elif view is None:
+            self._collect_app_logs()
+            content = '\n'.join(self._application_lines)
+        else:
+            content = self._read_legacy_log(view)
+        if not content.strip():
+            messagebox.showinfo('导出日志', '当前没有可导出的日志。', parent=self.root)
+            return
+        stem = Path(self.file_var.get()).stem[:80] or 'MultiExtract'
+        filename = f'{stem}-{datetime.now():%Y%m%d_%H%M%S}.log'
+        save_log(self.root, content, filename)
+
     def _delete_saved_logs(self):
         logdir = self.passwords.dir / 'logs'
         try:
@@ -5247,6 +5185,9 @@ class MainApp:
             self.txt.delete('1.0', 'end')
         if content:
             self.txt.insert('end', content)
+            excess = int(self.txt.index('end-1c').split('.')[0]) - TASK_LOG_LINES - 1
+            if excess > 0:
+                self.txt.delete('1.0', f'{excess + 1}.0')
             self.txt.see('end')
         self.txt.configure(state='disabled')
 
@@ -5292,17 +5233,22 @@ class MainApp:
         if isinstance(view, ExtractionTask):
             self._write_log('', replace=True)
             self._drain_log()
+        elif isinstance(view, tuple):
+            self._write_log('\n'.join(view) + '\n', replace=True)
         elif view:
-            try:
-                with open(view, 'rb') as stream:
-                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 1024 * 1024))
-                    content = stream.read().decode('utf-8', errors='replace')
-            except OSError:
-                content = ''
-            self._write_log(content, replace=True)
+            self._write_log(self._read_legacy_log(view), replace=True)
         else:
             self._collect_app_logs()
             self._write_log('\n'.join(self._application_lines) + '\n', replace=True)
+
+    @staticmethod
+    def _read_legacy_log(path):
+        try:
+            with open(path, 'rb') as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 1024 * 1024))
+                return stream.read().decode('utf-8', errors='replace')
+        except OSError:
+            return ''
 
     def _pump(self):
         self._pump_job = None
@@ -5453,7 +5399,13 @@ class MainApp:
         pea_missing = False
         for task in finished:
             res = task.result
-            del self._tasks[self._source_key(task.source)]
+            key = self._source_key(task.source)
+            del self._tasks[key]
+            lines, _ = task.log_since(0)
+            self._completed_logs[key] = tuple(lines)
+            self._completed_logs.move_to_end(key)
+            if len(self._completed_logs) > RECENT_TASK_LOGS:
+                self._completed_logs.popitem(last=False)
             self.task_history.finish(task.source, res)
             if res['ok']:
                 self.settings.set('ratio_hint', task.ratio_hint)
@@ -5499,9 +5451,11 @@ class MainApp:
             self._show_task_log(task)
         else:
             self._cur_step = 0
-            res = self.task_history.result(self.file_var.get())
+            source = self.file_var.get()
+            res = self.task_history.result(source)
             self._show_task_result(res)
-            self._show_task_log(res.get('log_path') if res else None)
+            view = self._completed_logs.get(self._source_key(source)) if source else None
+            self._show_task_log(view if view is not None else (res.get('log_path') if res else None))
 
     def _task_marker(self, source, result):
         task = self.task_for(source)
@@ -5622,10 +5576,8 @@ class MainApp:
 
 
 def main():
-    """程序入口：任何异常都写日志并弹窗提示，避免一打开就消失"""
+    """程序入口：异常时显示提示并提供诊断导出。"""
     initial = [path for path in sys.argv[1:] if os.path.exists(path)]
-
-    _write_startup_probe()
 
     try:
         app = MainApp(initial=initial)
@@ -5633,22 +5585,16 @@ def main():
         tb = traceback.format_exc()
         probs = diagnose_environment()
         extra = ' | '.join(probs) if probs else '未发现环境问题'
-        path = write_crash_log(tb, extra)
         show_fatal(
             'MultiExtract 启动失败',
-            '程序启动时发生错误，无法打开主界面。\n\n'
-            '%s\n\n'
-            '日志文件:\n%s' % (extra, path or '(写入失败)'))
+            f'程序启动时发生错误，无法打开主界面。\n\n{extra}', tb)
         return 1
 
     try:
         app.root.mainloop()
     except Exception:
         tb = traceback.format_exc()
-        path = write_crash_log(tb, '主循环异常')
-        show_fatal('MultiExtract 运行出错',
-                   '运行过程中发生错误。\n\n日志: %s\n\n%s'
-                   % (path or '(写入失败)', tb[-600:]))
+        show_fatal('MultiExtract 运行出错', '运行过程中发生错误。', tb)
         return 1
     return 0
 
