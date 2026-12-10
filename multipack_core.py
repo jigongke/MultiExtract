@@ -20,6 +20,7 @@ FORMATS = {
     'mp4': ('ZIP 伪装为 MP4', 'mp4'),
     'enc': ('ENC · S.S.E. AES-256', 'enc'),
 }
+LAYER_SUFFIXES = {f'.{extension}' for _, extension in FORMATS.values()}
 MP4_ENC_SUFFIX = '.mp4.enc'
 RESOURCE_ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -41,9 +42,13 @@ class Layer:
 
 
 def package_stem(path):
-    if path.name.lower().endswith(MP4_ENC_SUFFIX) and len(path.name) > len(MP4_ENC_SUFFIX):
-        return path.name[:-len(MP4_ENC_SUFFIX)]
-    return path.stem
+    while path.suffix.lower() in LAYER_SUFFIXES:
+        path = path.with_suffix('')
+    return path.name
+
+
+def package_destination(path, suffix):
+    return path.with_name(package_stem(path) + suffix)
 
 
 def _cancel(stop):

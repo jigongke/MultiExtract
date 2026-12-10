@@ -7,7 +7,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 import zipfile
 
-from multipack_core import Cancelled, Layer, PackError, _has_video_track, _wrap_mp4, create_package
+from multipack_core import Cancelled, Layer, PackError, _has_video_track, _wrap_mp4, create_package, package_destination
 from multipack_state import DEFAULT_LAYERS, PackState, load_state, save_state
 
 
@@ -38,6 +38,16 @@ class MultiPackTests(unittest.TestCase):
         self.assertTrue(_has_video_track(result, self.stop))
         with zipfile.ZipFile(result) as package:
             self.assertEqual(package.read('data.txt'), b'wrapped content')
+
+    def test_output_names_strip_stacked_layer_suffixes(self):
+        for suffix in ('.7z', '.zip', '.mp4', '.mp4.enc'):
+            with self.subTest(suffix=suffix):
+                selected = self.root / '12-10-5150.enc.MP4.ENC'
+                expected = self.root / f'12-10-5150{suffix}'
+                self.assertEqual(package_destination(selected, suffix), expected)
+                self.assertEqual(package_destination(expected, suffix), expected)
+        dotted = self.root / '12-10-5150.v2.zip.enc'
+        self.assertEqual(package_destination(dotted, '.mp4.enc').name, '12-10-5150.v2.mp4.enc')
 
     def test_mp4_layer_rejects_missing_and_audio_only_carriers(self):
         audio = self.root / 'audio.mp4'

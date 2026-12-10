@@ -7,11 +7,13 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from multipack_core import Cancelled, FORMATS, Layer, MP4_ENC_SUFFIX, PackError, create_package, package_stem
+from multipack_core import (
+    Cancelled, FORMATS, Layer, MP4_ENC_SUFFIX, PackError, create_package, package_destination, package_stem,
+)
 from multipack_state import DEFAULT_LAYERS, PackState, last_state_path, load_state, save_state
 
 
-VERSION = '0.2.0'
+VERSION = '0.2.1'
 TITLE = f'套壳压缩 · MultiPack v{VERSION}'
 LABELS = {label: kind for kind, (label, _) in FORMATS.items()}
 ARCHIVE_FILTER = [('MultiPack 存档', '*.multipack')]
@@ -178,6 +180,8 @@ class MultiPack:
             self.status.set('无法恢复上次配置')
             return
         self.apply_configuration(state)
+        if self.destination != state.destination:
+            self.schedule_state_save()
         self.status.set('已恢复上次配置')
 
     def schedule_state_save(self, *_):
@@ -261,7 +265,7 @@ class MultiPack:
                     widget.grid_remove()
             hint.configure(text='密码必填' if kind == 'enc' else '密码可选')
         if self.destination is not None:
-            self.destination = self.destination.with_name(package_stem(self.destination) + self.extension())
+            self.destination = package_destination(self.destination, self.extension())
         self.destination_text.set(str(self.destination) if self.destination else '选择最外层文件的保存位置')
         self.go.configure(state='normal' if self.sources else 'disabled')
 
@@ -293,7 +297,7 @@ class MultiPack:
         ext = self.extension()
         source = self.sources[0] if self.sources else Path('压缩包')
         if self.destination is None:
-            name = (source.name if source.is_dir() else source.stem) or '压缩包'
+            name = (source.name if source.is_dir() else package_stem(Path(source.stem))) or '压缩包'
             initial = source.parent / f'{name}-套壳{ext}'
         else:
             initial = self.destination
@@ -301,13 +305,7 @@ class MultiPack:
                                            initialfile=initial.name, defaultextension=ext,
                                            initialdir=initial.parent, filetypes=[('最外层文件', '*' + ext)])
         if path:
-            selected = Path(path)
-            if not selected.name.lower().endswith(ext):
-                name = selected.name
-                if ext == MP4_ENC_SUFFIX and selected.suffix.lower() in ('.mp4', '.enc'):
-                    name = selected.stem
-                selected = selected.with_name(name + ext)
-            self.destination = selected
+            self.destination = package_destination(Path(path), ext)
             self.destination_text.set(str(self.destination))
             self.schedule_state_save()
         return bool(path)
