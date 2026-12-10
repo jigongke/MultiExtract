@@ -8,12 +8,13 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from multipack_core import Cancelled, FORMATS, Layer, MP4_ENC_SUFFIX, PackError, create_package, package_stem
+from multipack_state import DEFAULT_LAYERS, PackState, last_state_path, load_state, save_state
 
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 TITLE = f'套壳压缩 · MultiPack v{VERSION}'
 LABELS = {label: kind for kind, (label, _) in FORMATS.items()}
-DEFAULT_LAYERS = ('7z', 'mp4', 'mp4', 'enc', 'zip')
+ARCHIVE_FILTER = [('MultiPack 存档', '*.multipack')]
 
 
 class MultiPack:
@@ -26,11 +27,15 @@ class MultiPack:
         self.events = SimpleQueue()
         self.controls = []
         self.rows = []
+        self.password_values = []
         self.carriers = {}
+        self.state_file = last_state_path()
+        self.state_timer = None
         self.source_text = tk.StringVar(value='选择要打包的文件或文件夹')
         self.destination_text = tk.StringVar(value='选择最外层文件的保存位置')
         self.status = tk.StringVar(value='就绪')
         self.visible = tk.BooleanVar()
+        self.remember_passwords = tk.BooleanVar()
         self.count = tk.StringVar(value='4')
         self.result = None
         root.title(TITLE)
@@ -38,6 +43,9 @@ class MultiPack:
         root.minsize(670, 550)
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.build()
+        self.restore_last()
+        for value in self.password_values:
+            value.trace_add('write', self.schedule_state_save)
         root.after(60, self.poll)
 
     def add_button(self, parent, label, action):
@@ -59,6 +67,7 @@ class MultiPack:
                         font=('Microsoft YaHei UI', 11, 'bold'))
         style.configure('Hint.TLabel', background='#ffffff', foreground='#415a72')
         style.configure('Card.TCheckbutton', background='#ffffff')
+        style.configure('Shell.TCheckbutton', background='#ecf1f7')
         style.configure('Primary.TButton', background='#175a9b', foreground='#ffffff', padding=(17, 9))
         style.map('Primary.TButton', background=[('disabled', '#6b8095'), ('active', '#104b85')])
         style.configure('TButton', padding=(10, 6))
@@ -66,7 +75,15 @@ class MultiPack:
 
         outer = ttk.Frame(self.root, style='Shell.TFrame', padding=(23, 17))
         outer.pack(fill='both', expand=True)
-        ttk.Label(outer, text='套壳压缩', style='Heading.TLabel').pack(anchor='w', pady=(0, 9))
+        header = ttk.Frame(outer, style='Shell.TFrame')
+        header.pack(fill='x', pady=(0, 9))
+        ttk.Label(header, text='套壳压缩', style='Heading.TLabel').pack(side='left')
+        self.add_button(header, '读取存档', self.open_archive).pack(side='right')
+        self.add_button(header, '保存存档', self.save_archive).pack(side='right', padx=(0, 6))
+        remember = ttk.Checkbutton(header, text='记住密码', variable=self.remember_passwords,
+                                   style='Shell.TCheckbutton', command=self.schedule_state_save)
+        remember.pack(side='right', padx=(0, 8))
+        self.controls.append((remember, 'normal'))
 
         inputs = ttk.Frame(outer, style='Card.TFrame', padding=(14, 10))
         inputs.pack(fill='x', pady=(0, 10))
@@ -85,7 +102,7 @@ class MultiPack:
         count = ttk.Combobox(top, state='readonly', textvariable=self.count,
                              values=('1', '2', '3', '4', '5'), width=3)
         count.pack(side='left', padx=(10, 4))
-        count.bind('<<ComboboxSelected>>', lambda _event: self.refresh_layers())
+        count.bind('<<ComboboxSelected>>', self.change_layers)
         self.controls.append((count, 'readonly'))
         ttk.Label(top, text='层，从内向外', style='Hint.TLabel').pack(side='left')
         ttk.Checkbutton(top, text='显示密码', variable=self.visible, style='Card.TCheckbutton',
@@ -97,8 +114,10 @@ class MultiPack:
             label = ttk.Label(grid, text=f'第 {index + 1} 层', style='Card.TLabel')
             fmt = ttk.Combobox(grid, state='readonly', width=21, values=tuple(LABELS))
             fmt.set(FORMATS[kind][0])
-            fmt.bind('<<ComboboxSelected>>', lambda _event: self.refresh_layers())
-            password = ttk.Entry(grid, show='•')
+            fmt.bind('<<ComboboxSelected>>', self.change_layers)
+            value = tk.StringVar()
+            self.password_values.append(value)
+            password = ttk.Entry(grid, textvariable=value, show='•')
             hint = ttk.Label(grid, style='Hint.TLabel', width=8)
             video = self.add_button(grid, '选择视频', lambda i=index: self.pick_carrier(i))
             video.configure(width=14)
@@ -130,6 +149,79 @@ class MultiPack:
         self.open_button.pack(side='right', padx=(0, 8))
         self.refresh_layers()
 
+    def configuration(self):
+        layers = tuple(Layer(LABELS[fmt.get()], password.get(), self.carriers.get(index))
+                       for index, (_, fmt, password, _, _) in enumerate(self.rows))
+        return PackState(int(self.count.get()), layers, self.sources, self.destination,
+                         self.remember_passwords.get())
+
+    def apply_configuration(self, state):
+        self.count.set(str(state.count))
+        self.sources = state.sources
+        self.destination = state.destination
+        self.remember_passwords.set(state.remember_passwords)
+        self.visible.set(False)
+        self.toggle_passwords()
+        for index, layer in enumerate(state.layers):
+            self.rows[index][1].set(FORMATS[layer.kind][0])
+            self.password_values[index].set(layer.password)
+            self.set_carrier(index, layer.carrier)
+        self.refresh_sources()
+        self.refresh_layers()
+
+    def restore_last(self):
+        try:
+            state = load_state(self.state_file)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            self.status.set('无法恢复上次配置')
+            return
+        self.apply_configuration(state)
+        self.status.set('已恢复上次配置')
+
+    def schedule_state_save(self, *_):
+        if self.state_timer is not None:
+            self.root.after_cancel(self.state_timer)
+        self.state_timer = self.root.after(500, self.save_last)
+
+    def save_last(self):
+        self.state_timer = None
+        try:
+            save_state(self.state_file, self.configuration())
+        except (OSError, ValueError):
+            if self.stop is None:
+                self.status.set('无法保存上次配置')
+
+    def save_archive(self):
+        filename = filedialog.asksaveasfilename(parent=self.root, title='保存配置存档',
+                                               defaultextension='.multipack', filetypes=ARCHIVE_FILTER,
+                                               initialfile='MultiPack-配置.multipack')
+        if not filename:
+            return
+        try:
+            save_state(Path(filename), self.configuration())
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('保存存档失败', str(exc), parent=self.root)
+        else:
+            self.status.set('配置存档已保存')
+
+    def open_archive(self):
+        filename = filedialog.askopenfilename(parent=self.root, title='读取配置存档', filetypes=ARCHIVE_FILTER)
+        if not filename:
+            return
+        try:
+            state = load_state(Path(filename))
+        except (OSError, ValueError):
+            messagebox.showerror('读取存档失败', '请确认存档完整，且由当前 Windows 账户保存。', parent=self.root)
+            return
+        self.apply_configuration(state)
+        self.schedule_state_save()
+        self.result = None
+        self.open_button.configure(state='disabled')
+        self.bar['value'] = 0
+        self.status.set('已读取配置存档')
+
     def pick_files(self):
         paths = filedialog.askopenfilenames(parent=self.root, title='选择要打包的文件')
         if paths:
@@ -142,11 +234,15 @@ class MultiPack:
 
     def set_sources(self, paths):
         self.sources = tuple(map(Path, paths))
+        self.refresh_sources()
+        self.schedule_state_save()
+
+    def refresh_sources(self):
         names = '、'.join(path.name for path in self.sources[:3])
         if len(self.sources) > 3:
             names += f' 等 {len(self.sources)} 项'
-        self.source_text.set(names)
-        self.go.configure(state='normal')
+        self.source_text.set(names or '选择要打包的文件或文件夹')
+        self.go.configure(state='normal' if self.sources else 'disabled')
 
     def extension(self):
         kinds = [LABELS[fmt.get()] for _, fmt, _, _, _ in self.rows[:int(self.count.get())]]
@@ -166,8 +262,12 @@ class MultiPack:
             hint.configure(text='密码必填' if kind == 'enc' else '密码可选')
         if self.destination is not None:
             self.destination = self.destination.with_name(package_stem(self.destination) + self.extension())
-            self.destination_text.set(str(self.destination))
+        self.destination_text.set(str(self.destination) if self.destination else '选择最外层文件的保存位置')
         self.go.configure(state='normal' if self.sources else 'disabled')
+
+    def change_layers(self, _event):
+        self.refresh_layers()
+        self.schedule_state_save()
 
     def toggle_passwords(self):
         for _, _, password, _, _ in self.rows:
@@ -177,17 +277,29 @@ class MultiPack:
         path = filedialog.askopenfilename(parent=self.root, title=f'选择第 {index + 1} 层的 MP4 伪装视频',
                                           filetypes=[('MP4 视频', '*.mp4')])
         if path:
-            selected = self.carriers[index] = Path(path)
-            label = selected.name
-            self.rows[index][4].configure(text=label if len(label) <= 14 else label[:11] + '…')
+            self.set_carrier(index, Path(path))
+            self.schedule_state_save()
+
+    def set_carrier(self, index, path):
+        if path is None:
+            self.carriers.pop(index, None)
+            label = '选择视频'
+        else:
+            self.carriers[index] = path
+            label = path.name
+        self.rows[index][4].configure(text=label if len(label) <= 14 else label[:11] + '…')
 
     def pick_destination(self):
         ext = self.extension()
         source = self.sources[0] if self.sources else Path('压缩包')
-        name = source.name if source.is_dir() else source.stem
+        if self.destination is None:
+            name = (source.name if source.is_dir() else source.stem) or '压缩包'
+            initial = source.parent / f'{name}-套壳{ext}'
+        else:
+            initial = self.destination
         path = filedialog.asksaveasfilename(parent=self.root, title='保存打包结果',
-                                           initialfile=f'{name}-套壳{ext}', defaultextension=ext,
-                                           initialdir=source.parent, filetypes=[('最外层文件', '*' + ext)])
+                                           initialfile=initial.name, defaultextension=ext,
+                                           initialdir=initial.parent, filetypes=[('最外层文件', '*' + ext)])
         if path:
             selected = Path(path)
             if not selected.name.lower().endswith(ext):
@@ -197,13 +309,14 @@ class MultiPack:
                 selected = selected.with_name(name + ext)
             self.destination = selected
             self.destination_text.set(str(self.destination))
+            self.schedule_state_save()
+        return bool(path)
 
     def start(self):
         if self.stop is not None or not self.sources:
             return
-        if self.destination is None:
-            self.pick_destination()
-            if self.destination is None:
+        if self.destination is None or os.path.lexists(self.destination):
+            if not self.pick_destination():
                 return
         layers = [Layer(LABELS[fmt.get()], pwd.get(), self.carriers.get(index))
                   for index, (_, fmt, pwd, _, _) in enumerate(self.rows[:int(self.count.get())])]
@@ -264,7 +377,6 @@ class MultiPack:
                 self.open_button.configure(state='normal')
                 self.status.set('打包完成')
                 self.bar['value'] = 100
-                self.destination = None
             elif event == 'cancelled':
                 self.status.set('已取消')
             else:
@@ -287,10 +399,17 @@ class MultiPack:
 
     def close(self):
         if self.stop is None:
+            self.flush_state_save()
             self.root.destroy()
         elif messagebox.askyesno('退出', '取消当前打包并退出吗？', parent=self.root):
+            self.flush_state_save()
             self.closing = True
             self.cancel()
+
+    def flush_state_save(self):
+        if self.state_timer is not None:
+            self.root.after_cancel(self.state_timer)
+            self.save_last()
 
 
 if __name__ == '__main__':

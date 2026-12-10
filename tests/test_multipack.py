@@ -1,12 +1,14 @@
 import struct
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 import zipfile
 
 from multipack_core import Cancelled, Layer, PackError, _has_video_track, _wrap_mp4, create_package
+from multipack_state import DEFAULT_LAYERS, PackState, load_state, save_state
 
 
 def box(kind, data):
@@ -83,3 +85,34 @@ class MultiPackTests(unittest.TestCase):
         with zipfile.ZipFile(inner) as archive:
             self.assertEqual(archive.read(source.name), b'payload')
         self.assertFalse(list(self.root.glob('.multipack-*')))
+
+
+class MultiPackStateTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.archive = self.root / '常用配置.multipack'
+        layers = tuple(Layer(kind, f'独立密码 {i}', self.root / f'video-{i}.mp4' if kind == 'mp4' else None)
+                       for i, kind in enumerate(DEFAULT_LAYERS))
+        self.state = PackState(4, layers, (self.root / '111',), self.root / '567.mp4.enc', True)
+        self.dpapi = self.enterContext(patch('multipack_state._dpapi', side_effect=lambda data, **_: data[::-1]))
+
+    def test_archives_restore_paths_and_only_include_opted_in_passwords(self):
+        save_state(self.archive, self.state)
+        self.assertEqual(load_state(self.archive), self.state)
+        self.assertTrue(self.dpapi.call_args_list[0].kwargs['protect'])
+        self.assertFalse(self.dpapi.call_args_list[1].kwargs['protect'])
+
+        without_passwords = replace(self.state, remember_passwords=False)
+        save_state(self.archive, without_passwords)
+        self.assertNotIn(b'"password"', self.dpapi.call_args.args[0])
+        self.assertEqual(load_state(self.archive),
+                         replace(without_passwords,
+                                 layers=tuple(replace(layer, password='') for layer in self.state.layers)))
+
+    def test_failed_encryption_leaves_the_saved_state_in_place(self):
+        save_state(self.archive, self.state)
+        original = self.archive.read_bytes()
+        self.dpapi.side_effect = OSError('Encryption failed')
+        with self.assertRaises(OSError):
+            save_state(self.archive, replace(self.state, count=1))
+        self.assertEqual(self.archive.read_bytes(), original)
