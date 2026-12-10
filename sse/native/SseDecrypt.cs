@@ -322,7 +322,7 @@ internal static class SseDecrypt
         return Encoding.ASCII.GetString(Read(input, 10)) == "PFTEREC1\u0001\u0001" ? protectedLength : -1;
     }
 
-    private static byte[] Derive(IDigest digest, byte[] input, string salt, string info, int bytes)
+    internal static byte[] Derive(IDigest digest, byte[] input, string salt, string info, int bytes)
     {
         var hkdf = new HkdfBytesGenerator(digest);
         hkdf.Init(new HkdfParameters(input, Encoding.ASCII.GetBytes(salt), Encoding.ASCII.GetBytes(info)));
@@ -338,7 +338,7 @@ internal static class SseDecrypt
         return false;
     }
 
-    private static byte[] EncodePassword(string password, bool desktopEncoding)
+    internal static byte[] EncodePassword(string password, bool desktopEncoding)
     {
         var encoded = new StringBuilder();
         for (int i = 0; i < password.Length; i++)

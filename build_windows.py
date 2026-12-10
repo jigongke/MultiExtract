@@ -65,15 +65,15 @@ def prepare_sse(work):
     return bundle
 
 
-def write_version(path):
-    parts = tuple(map(int, VERSION.split('.'))) + (0,)
+def write_version(path, *, name=NAME, version=VERSION, internal_name='MultiExtract'):
+    parts = tuple(map(int, version.split('.'))) + (0,)
     info = {
-        'FileDescription': f'{NAME} v{VERSION}',
-        'FileVersion': VERSION,
-        'InternalName': 'MultiExtract',
-        'OriginalFilename': f'{PRODUCT}.exe',
-        'ProductName': NAME,
-        'ProductVersion': VERSION,
+        'FileDescription': f'{name} v{version}',
+        'FileVersion': version,
+        'InternalName': internal_name,
+        'OriginalFilename': f'{name}v{version}.exe',
+        'ProductName': name,
+        'ProductVersion': version,
     }
     resource = versioninfo.VSVersionInfo(
         versioninfo.FixedFileInfo(filevers=parts, prodvers=parts),
