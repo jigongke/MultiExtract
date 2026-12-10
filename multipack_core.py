@@ -51,6 +51,19 @@ def package_destination(path, suffix):
     return path.with_name(package_stem(path) + suffix)
 
 
+def normalize_output_stem(name):
+    name = name.strip()
+    if not name or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+        raise ValueError('请输入文件主名，不能包含路径或 Windows 文件名禁用字符。')
+    stem = package_stem(Path(name))
+    if not stem or stem.endswith(('.', ' ')) or stem.lower() in LAYER_SUFFIXES:
+        raise ValueError('请输入有效的文件主名。')
+    device = stem.split('.', 1)[0].rstrip()
+    if re.fullmatch(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]', device, re.IGNORECASE):
+        raise ValueError('此名称由 Windows 保留，请换一个文件主名。')
+    return stem
+
+
 def _cancel(stop):
     if stop.is_set():
         raise Cancelled('已取消打包。')

@@ -1,3 +1,4 @@
+import json
 import struct
 import tempfile
 import unittest
@@ -7,7 +8,10 @@ from threading import Event
 from unittest.mock import Mock, patch
 import zipfile
 
-from multipack_core import Cancelled, Layer, PackError, _has_video_track, _wrap_mp4, create_package, package_destination
+from multipack_core import (
+    Cancelled, Layer, PackError, _has_video_track, _wrap_mp4, create_package, normalize_output_stem,
+    package_destination,
+)
 from multipack_state import DEFAULT_LAYERS, PackState, load_state, save_state
 
 
@@ -48,6 +52,13 @@ class MultiPackTests(unittest.TestCase):
                 self.assertEqual(package_destination(expected, suffix), expected)
         dotted = self.root / '12-10-5150.v2.zip.enc'
         self.assertEqual(package_destination(dotted, '.mp4.enc').name, '12-10-5150.v2.mp4.enc')
+
+    def test_rename_uses_the_stem_and_rejects_invalid_windows_names(self):
+        self.assertEqual(normalize_output_stem('12-10-5150.enc.mp4.enc'), '12-10-5150')
+        self.assertEqual(normalize_output_stem('资料.v2.zip'), '资料.v2')
+        for invalid in ('', '.mp4.enc', 'relative\\name', 'CON.zip', 'NUL', 'bad:name', 'bad.'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                normalize_output_stem(invalid)
 
     def test_mp4_layer_rejects_missing_and_audio_only_carriers(self):
         audio = self.root / 'audio.mp4'
@@ -103,21 +114,29 @@ class MultiPackStateTests(unittest.TestCase):
         self.archive = self.root / '常用配置.multipack'
         layers = tuple(Layer(kind, f'独立密码 {i}', self.root / f'video-{i}.mp4' if kind == 'mp4' else None)
                        for i, kind in enumerate(DEFAULT_LAYERS))
-        self.state = PackState(4, layers, (self.root / '111',), self.root / '567.mp4.enc', True)
+        self.state = PackState(4, layers, (self.root / '111',), self.root / '567.mp4.enc')
         self.dpapi = self.enterContext(patch('multipack_state._dpapi', side_effect=lambda data, **_: data[::-1]))
 
-    def test_archives_restore_paths_and_only_include_opted_in_passwords(self):
+    def test_archives_restore_paths_and_passwords(self):
         save_state(self.archive, self.state)
         self.assertEqual(load_state(self.archive), self.state)
         self.assertTrue(self.dpapi.call_args_list[0].kwargs['protect'])
         self.assertFalse(self.dpapi.call_args_list[1].kwargs['protect'])
 
-        without_passwords = replace(self.state, remember_passwords=False)
-        save_state(self.archive, without_passwords)
-        self.assertNotIn(b'"password"', self.dpapi.call_args.args[0])
-        self.assertEqual(load_state(self.archive),
-                         replace(without_passwords,
-                                 layers=tuple(replace(layer, password='') for layer in self.state.layers)))
+
+    def test_legacy_archive_missing_passwords_can_be_loaded_then_saved_with_passwords(self):
+        save_state(self.archive, self.state)
+        old = json.loads(self.archive.read_bytes()[::-1])
+        old['remember_passwords'] = False
+        old.pop('draft_stem')
+        for layer in old['layers']:
+            layer.pop('password')
+        self.archive.write_bytes(json.dumps(old).encode('utf-8')[::-1])
+        restored = load_state(self.archive)
+        self.assertEqual(restored, replace(self.state, layers=tuple(replace(layer, password='')
+                                                                  for layer in self.state.layers)))
+        save_state(self.archive, replace(restored, layers=self.state.layers))
+        self.assertEqual(load_state(self.archive), self.state)
 
     def test_failed_encryption_leaves_the_saved_state_in_place(self):
         save_state(self.archive, self.state)
@@ -126,3 +145,8 @@ class MultiPackStateTests(unittest.TestCase):
         with self.assertRaises(OSError):
             save_state(self.archive, replace(self.state, count=1))
         self.assertEqual(self.archive.read_bytes(), original)
+
+    def test_rename_can_be_remembered_before_choosing_a_destination(self):
+        draft = replace(self.state, destination=None, draft_stem='12-10-5150')
+        save_state(self.archive, draft)
+        self.assertEqual(load_state(self.archive), draft)

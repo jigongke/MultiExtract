@@ -5,18 +5,61 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from multipack_core import (
-    Cancelled, FORMATS, Layer, MP4_ENC_SUFFIX, PackError, create_package, package_destination, package_stem,
+    Cancelled, FORMATS, Layer, MP4_ENC_SUFFIX, PackError, create_package, normalize_output_stem,
+    package_destination, package_stem,
 )
 from multipack_state import DEFAULT_LAYERS, PackState, last_state_path, load_state, save_state
 
 
-VERSION = '0.2.1'
+VERSION = '0.2.2'
 TITLE = f'套壳压缩 · MultiPack v{VERSION}'
 LABELS = {label: kind for kind, (label, _) in FORMATS.items()}
 ARCHIVE_FILTER = [('MultiPack 存档', '*.multipack')]
+
+
+class OutputNameDialog(simpledialog.Dialog):
+    def __init__(self, parent, stem, suffixes):
+        self.stem = tk.StringVar(parent, value=stem)
+        self.preview = tk.StringVar(parent)
+        self.suffixes = suffixes
+        super().__init__(parent, title='改名')
+        self.stem.trace_remove('write', self.preview_trace)
+
+    def body(self, parent):
+        ttk.Label(parent, text='输出主名').pack(anchor='w')
+        entry = ttk.Entry(parent, textvariable=self.stem, width=44)
+        entry.pack(fill='x', pady=(4, 12))
+        entry.selection_range(0, tk.END)
+        ttk.Label(parent, textvariable=self.preview, justify='left', wraplength=400).pack(anchor='w')
+        self.preview_trace = self.stem.trace_add('write', self.update_preview)
+        self.update_preview()
+        return entry
+
+    def buttonbox(self):
+        row = ttk.Frame(self, padding=(6, 3, 6, 8))
+        row.pack(fill='x')
+        ttk.Button(row, text='取消', command=self.cancel).pack(side='right')
+        ttk.Button(row, text='确定', command=self.ok).pack(side='right', padx=(0, 6))
+        self.bind('<Return>', self.ok)
+        self.bind('<Escape>', self.cancel)
+
+    def update_preview(self, *_):
+        try:
+            stem = normalize_output_stem(self.stem.get())
+        except ValueError as exc:
+            self.preview.set(str(exc))
+        else:
+            self.preview.set('\n'.join(f'第 {i} 层 · {stem}{suffix}' for i, suffix in enumerate(self.suffixes, 1)))
+
+    def validate(self):
+        try:
+            self.result = normalize_output_stem(self.stem.get())
+        except ValueError:
+            return False
+        return True
 
 
 class MultiPack:
@@ -24,6 +67,7 @@ class MultiPack:
         self.root = root
         self.sources = ()
         self.destination = None
+        self.draft_stem = None
         self.stop = None
         self.closing = False
         self.events = SimpleQueue()
@@ -37,7 +81,6 @@ class MultiPack:
         self.destination_text = tk.StringVar(value='选择最外层文件的保存位置')
         self.status = tk.StringVar(value='就绪')
         self.visible = tk.BooleanVar()
-        self.remember_passwords = tk.BooleanVar()
         self.count = tk.StringVar(value='4')
         self.result = None
         root.title(TITLE)
@@ -69,7 +112,6 @@ class MultiPack:
                         font=('Microsoft YaHei UI', 11, 'bold'))
         style.configure('Hint.TLabel', background='#ffffff', foreground='#415a72')
         style.configure('Card.TCheckbutton', background='#ffffff')
-        style.configure('Shell.TCheckbutton', background='#ecf1f7')
         style.configure('Primary.TButton', background='#175a9b', foreground='#ffffff', padding=(17, 9))
         style.map('Primary.TButton', background=[('disabled', '#6b8095'), ('active', '#104b85')])
         style.configure('TButton', padding=(10, 6))
@@ -82,10 +124,6 @@ class MultiPack:
         ttk.Label(header, text='套壳压缩', style='Heading.TLabel').pack(side='left')
         self.add_button(header, '读取存档', self.open_archive).pack(side='right')
         self.add_button(header, '保存存档', self.save_archive).pack(side='right', padx=(0, 6))
-        remember = ttk.Checkbutton(header, text='记住密码', variable=self.remember_passwords,
-                                   style='Shell.TCheckbutton', command=self.schedule_state_save)
-        remember.pack(side='right', padx=(0, 8))
-        self.controls.append((remember, 'normal'))
 
         inputs = ttk.Frame(outer, style='Card.TFrame', padding=(14, 10))
         inputs.pack(fill='x', pady=(0, 10))
@@ -134,8 +172,9 @@ class MultiPack:
         output = ttk.Frame(outer, style='Card.TFrame', padding=(14, 9))
         output.pack(fill='x')
         self.add_button(output, '选择保存位置', self.pick_destination).pack(side='right')
+        self.add_button(output, '改名', self.rename_output).pack(side='right', padx=(0, 6))
         ttk.Label(output, textvariable=self.destination_text, style='Card.TLabel',
-                  wraplength=520).pack(side='left', fill='x', expand=True)
+                  wraplength=470).pack(side='left', fill='x', expand=True)
 
         footer = ttk.Frame(outer, style='Shell.TFrame', padding=(0, 13, 0, 0))
         footer.pack(side='bottom', fill='x')
@@ -154,14 +193,13 @@ class MultiPack:
     def configuration(self):
         layers = tuple(Layer(LABELS[fmt.get()], password.get(), self.carriers.get(index))
                        for index, (_, fmt, password, _, _) in enumerate(self.rows))
-        return PackState(int(self.count.get()), layers, self.sources, self.destination,
-                         self.remember_passwords.get())
+        return PackState(int(self.count.get()), layers, self.sources, self.destination, self.draft_stem)
 
     def apply_configuration(self, state):
         self.count.set(str(state.count))
         self.sources = state.sources
         self.destination = state.destination
-        self.remember_passwords.set(state.remember_passwords)
+        self.draft_stem = state.draft_stem
         self.visible.set(False)
         self.toggle_passwords()
         for index, layer in enumerate(state.layers):
@@ -248,11 +286,15 @@ class MultiPack:
         self.source_text.set(names or '选择要打包的文件或文件夹')
         self.go.configure(state='normal' if self.sources else 'disabled')
 
-    def extension(self):
+    def layer_suffixes(self):
         kinds = [LABELS[fmt.get()] for _, fmt, _, _, _ in self.rows[:int(self.count.get())]]
+        suffixes = [f'.{FORMATS[kind][1]}' for kind in kinds]
         if kinds[-2:] == ['mp4', 'enc']:
-            return MP4_ENC_SUFFIX
-        return '.' + FORMATS[kinds[-1]][1]
+            suffixes[-1] = MP4_ENC_SUFFIX
+        return suffixes
+
+    def extension(self):
+        return self.layer_suffixes()[-1]
 
     def refresh_layers(self):
         count = int(self.count.get())
@@ -266,7 +308,7 @@ class MultiPack:
             hint.configure(text='密码必填' if kind == 'enc' else '密码可选')
         if self.destination is not None:
             self.destination = package_destination(self.destination, self.extension())
-        self.destination_text.set(str(self.destination) if self.destination else '选择最外层文件的保存位置')
+        self.refresh_destination_label()
         self.go.configure(state='normal' if self.sources else 'disabled')
 
     def change_layers(self, _event):
@@ -293,12 +335,42 @@ class MultiPack:
             label = path.name
         self.rows[index][4].configure(text=label if len(label) <= 14 else label[:11] + '…')
 
+    def suggested_stem(self):
+        if self.destination is not None:
+            return package_stem(self.destination)
+        if self.draft_stem is not None:
+            return self.draft_stem
+        if not self.sources:
+            return '压缩包'
+        source = self.sources[0]
+        name = (source.name if source.is_dir() else package_stem(Path(source.stem))) or '压缩包'
+        return f'{name}-套壳'
+
+    def refresh_destination_label(self):
+        if self.destination is not None:
+            text = str(self.destination)
+        elif self.draft_stem is not None:
+            text = f'{self.draft_stem}{self.extension()}（请选择保存位置）'
+        else:
+            text = '选择最外层文件的保存位置'
+        self.destination_text.set(text)
+
+    def rename_output(self):
+        stem = OutputNameDialog(self.root, self.suggested_stem(), self.layer_suffixes()).result
+        if stem is None:
+            return
+        if self.destination is None:
+            self.draft_stem = stem
+        else:
+            self.destination = self.destination.with_name(stem + self.extension())
+        self.refresh_destination_label()
+        self.schedule_state_save()
+
     def pick_destination(self):
         ext = self.extension()
-        source = self.sources[0] if self.sources else Path('压缩包')
         if self.destination is None:
-            name = (source.name if source.is_dir() else package_stem(Path(source.stem))) or '压缩包'
-            initial = source.parent / f'{name}-套壳{ext}'
+            folder = self.sources[0].parent if self.sources else Path.cwd()
+            initial = folder / (self.suggested_stem() + ext)
         else:
             initial = self.destination
         path = filedialog.asksaveasfilename(parent=self.root, title='保存打包结果',
@@ -306,7 +378,8 @@ class MultiPack:
                                            initialdir=initial.parent, filetypes=[('最外层文件', '*' + ext)])
         if path:
             self.destination = package_destination(Path(path), ext)
-            self.destination_text.set(str(self.destination))
+            self.draft_stem = None
+            self.refresh_destination_label()
             self.schedule_state_save()
         return bool(path)
 
@@ -326,6 +399,7 @@ class MultiPack:
         if missing:
             messagebox.showwarning('缺少伪装视频', f'请选择第 {"、".join(missing)} 层的伪装视频。', parent=self.root)
             return
+        self.flush_state_save()
         stop = self.stop = Event()
         self.result = None
         self.open_button.configure(state='disabled')
