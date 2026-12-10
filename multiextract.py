@@ -35,6 +35,7 @@ from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from typing import Optional, List, Tuple, Set, Callable
@@ -69,7 +70,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.6.3"
+APP_VERSION = "3.6.4"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -423,25 +424,14 @@ def format_eta(seconds):
 # ============================================================
 #  三、解压进度监控器（v3.2 新增 · v3.3 全引擎兼容）
 # ============================================================
-def estimate_uncompressed_size(archive):
-    """尽量算出「解压后总大小」作为进度条分母（精确支持 ZIP，其余返回 0）
-
-    ZIP 中央目录里带着每个条目的原始大小，即使文件被加密/改名也能读到，
-    有了它进度条就是精确百分比而不是估算。
-    """
+def zip_archive_details(archive):
+    """Read the unpacked size and encryption flag from a ZIP's central directory."""
     try:
-        if zipfile.is_zipfile(archive):
-            with zipfile.ZipFile(archive) as z:
-                total = 0
-                for info in z.infolist():
-                    try:
-                        total += max(0, int(info.file_size or 0))
-                    except Exception:
-                        continue
-                return total
+        with zipfile.ZipFile(archive) as package:
+            members = package.infolist()
+            return sum(member.file_size for member in members), any(member.flag_bits & 1 for member in members)
     except Exception:
-        pass
-    return 0
+        return 0, False
 
 
 class ExtractProgressMonitor:
@@ -889,17 +879,17 @@ class EngineManager:
 
     # ---------- 解压 ----------
     def extract(self, archive, outdir, password=None, fmt=None, line_cb=None,
-                timeout_min=180, cancel_event=None, progress_monitor=None):
+                timeout_min=180, cancel_event=None, progress_monitor=None, *, embedded_zip=False):
         if not self.available:
             raise AppError(ErrorCode.ENGINE_NOT_FOUND)
-        order = self.engine_order(fmt)
+        order = ['7zip'] if embedded_zip else self.engine_order(fmt)
         if not order:
             raise AppError(ErrorCode.ENGINE_NOT_FOUND)
 
         runners = {
             'unrar': self._run_unrar,
             'winrar': self._run_winrar,
-            '7zip': self._run_7z,
+            '7zip': partial(self._run_7z, zip_only=True) if embedded_zip else self._run_7z,
             'bandizip': self._run_bandizip,
         }
         last = None
@@ -974,8 +964,10 @@ class EngineManager:
                                         cancel_event, timeout_min, progress_monitor, line_cb)
 
     def _run_7z(self, exe, archive, outdir, password, line_cb, timeout_min,
-                cancel_event, progress_monitor=None):
+                cancel_event, progress_monitor=None, *, zip_only=False):
         cmd = [exe, 'x', '-y', '-bd', '-bsp1', '-sccUTF-8', '-o' + outdir.rstrip('\\/')]
+        if zip_only:
+            cmd.append('-tzip')
         # 始终给出 -p，避免 7-Zip 交互式索要密码而卡住
         cmd.append('-p' + (password or ''))
         cmd += ['--', archive]
@@ -1108,6 +1100,11 @@ class EngineManager:
                 password_error = any(kw in diagnostic for kw in PASSWORD_ERROR_KEYWORDS)
             if (key == 'unrar' and code == 11) or password_error:
                 raise AppError(ErrorCode.PASSWORD_WRONG)
+            if key == 'bandizip' and any(
+                line.casefold() == 'error: password required' or ': password is needed)' in line.casefold()
+                for line in diagnostics
+            ):
+                raise AppError(ErrorCode.PASSWORD_ENCRYPTED)
             tail = ' | '.join(list(diagnostics)[-6:])
             raise AppError(ErrorCode.EXTRACT_FAILED, f'引擎退出码 {code} {tail}')
 
@@ -3412,12 +3409,13 @@ class ExtractionTask:
                 self._update_progress(step_i, n, '解压中...')
                 self._log('')
                 self._log(f'--- 第 {step_i}/{n} 层 ---  输入: {os.path.basename(current)}')
+                layer_start = time.monotonic()
                 try:
                     produced, out_layer = self._run_one_step(
                         current, outdir, mode, force_ext, pw, step_i, current_fmt)
                     res['ok'] += 1
                     res['open_dir'] = out_layer
-                    self._log(f'  第{step_i}层成功，产物目录: {os.path.basename(out_layer)}')
+                    self._log(f'  第{step_i}层成功（{time.monotonic() - layer_start:.1f} 秒），产物目录: {os.path.basename(out_layer)}')
                     self._learn_ratio(current, out_layer)
                     layer_dirs.append(out_layer)
                     self._log(f'  产出 {len(produced)} 个文件:')
@@ -3559,11 +3557,7 @@ class ExtractionTask:
         if not current_fmt and (mode != 'force' or force_ext == 'zip'):
             offset = embedded_mp4_zip_offset(filepath)
             if offset is not None:
-                self._log(f'  MP4 内嵌 ZIP 已定位（偏移 {offset} 字节），正在提取压缩数据…')
-                with tempfile.TemporaryDirectory(prefix='.内嵌ZIP-', dir=outdir) as staging:
-                    staged = os.path.join(staging, Path(filepath).with_suffix('.zip').name)
-                    split_file(filepath, staged, offset, cancel_event=self.cancel_event)
-                    return self._extract_layer(staged, outdir, mode, force_ext, pw, step_i, 'zip')
+                return self._extract_layer(filepath, outdir, mode, force_ext, pw, step_i, 'zip', zip_offset=offset)
         return self._extract_layer(filepath, outdir, mode, force_ext, pw, step_i, current_fmt)
 
     def _decrypt_layer(self, filepath, outdir, password, step, fmt):
@@ -3620,7 +3614,7 @@ class ExtractionTask:
             return files, dest
         raise last_error
 
-    def _extract_layer(self, filepath, outdir, mode, force_ext, pw, step_i, current_fmt):
+    def _extract_layer(self, filepath, outdir, mode, force_ext, pw, step_i, current_fmt, *, zip_offset=None):
         stem = Path(filepath).stem or 'file'
         layer_dir = unique_dirpath(outdir, f"{stem}_解压{step_i}")
         try:
@@ -3631,6 +3625,26 @@ class ExtractionTask:
 
         if self.cancel_event.is_set():
             raise AppError(ErrorCode.CANCELLED)
+
+        if zip_offset is not None:
+            self._log(f'  MP4 内嵌 ZIP 已定位（偏移 {zip_offset} 字节）。')
+            if self.engine.pref in ('auto', '7zip') and os.path.isfile(self.engine.found.get('7zip', '')):
+                try:
+                    self._log('  使用 7-Zip 直接读取内嵌 ZIP。')
+                    files = self._try_passwords(filepath, layer_dir, pw, fmt='zip', step=step_i, embedded_zip=True)
+                    return files, layer_dir
+                except _UnsafeExtractionOutput:
+                    raise
+                except AppError as exc:
+                    if exc.code not in (ErrorCode.EXTRACT_FAILED, ErrorCode.EXTRACT_NO_OUTPUT,
+                                        ErrorCode.ENGINE_NOT_FOUND, ErrorCode.PROCESS_START_FAILED):
+                        raise
+                    self._log('  直接读取失败，改用临时 ZIP。')
+            with tempfile.TemporaryDirectory(prefix='.内嵌ZIP-', dir=outdir) as staging:
+                staged = os.path.join(staging, Path(filepath).with_suffix('.zip').name)
+                split_file(filepath, staged, zip_offset, cancel_event=self.cancel_event)
+                files = self._try_passwords(staged, layer_dir, pw, fmt='zip', step=step_i)
+            return files, layer_dir
 
         head = is_multipart_first_volume(filepath) or sniff_header(filepath) or current_fmt
         fmt = force_ext if mode == 'force' else head
@@ -3707,7 +3721,7 @@ class ExtractionTask:
                 self._log(f'  已暂存并更换扩展名: {os.path.basename(archive)}')
             yield archive
 
-    def _try_passwords(self, archive, outdir, pw, fmt, step):
+    def _try_passwords(self, archive, outdir, pw, fmt, step, *, embedded_zip=False):
         # v3.3: 进度监控对所有引擎都生效
         #   · 命令行引擎 → 解析引擎输出的百分比
         #   · 图形界面引擎 → 按输出体积增长估算
@@ -3718,7 +3732,7 @@ class ExtractionTask:
         except Exception:
             pass
 
-        expected = estimate_uncompressed_size(archive)
+        expected, encrypted = zip_archive_details(archive)
         if expected > 0:
             self._log('  包内解压后总大小 %s → 进度条按精确百分比显示。'
                       % get_file_size_str(expected))
@@ -3732,8 +3746,15 @@ class ExtractionTask:
             ratio_hint=self.ratio_hint,
         )
 
+        candidates = self.passwords.candidates_for(pw)
+        if encrypted and not pw:
+            candidates = [candidate for candidate in candidates if candidate]
+            if not candidates:
+                raise AppError(ErrorCode.PASSWORD_ENCRYPTED, f'请填写第{step}层的 ZIP 密码')
+            self._log(f'  第{step}层为加密 ZIP，正在尝试密码库中的密码。')
+
         last_password_error = None
-        for index, p in enumerate(self.passwords.candidates_for(pw), 1):
+        for index, p in enumerate(candidates, 1):
             if self.cancel_event.is_set():
                 raise AppError(ErrorCode.CANCELLED)
             if index == 2 and pw:
@@ -3747,10 +3768,12 @@ class ExtractionTask:
                     files = self.engine.extract(
                         archive, outdir, password=p, fmt=fmt,
                         line_cb=lambda s: self._log('    ' + s),
-                        cancel_event=self.cancel_event, progress_monitor=monitor)
+                        cancel_event=self.cancel_event, progress_monitor=monitor, embedded_zip=embedded_zip)
                 finally:
                     monitor.stop()
             except AppError as exc:
+                if embedded_zip and exc.code == ErrorCode.EXTRACT_NO_OUTPUT:
+                    raise
                 if exc.code not in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED,
                                     ErrorCode.EXTRACT_NO_OUTPUT):
                     raise
@@ -5385,8 +5408,9 @@ class MainApp:
     def _dispatch_tasks(self):
         if self._closing:
             return
-        slots = MAX_PARALLEL_TASKS - sum(task.thread is not None and task.result is None
-                                        for task in self._tasks.values())
+        processors = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+        limit = 1 if processors <= 4 else MAX_PARALLEL_TASKS
+        slots = limit - sum(task.thread is not None and task.result is None for task in self._tasks.values())
         for task in self._tasks.values():
             if slots <= 0:
                 break

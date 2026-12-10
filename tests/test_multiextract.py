@@ -158,6 +158,31 @@ class ArchiveDetectionTests(WorkspaceTest):
         self.assertEqual(error.exception.code, mx.ErrorCode.CANCELLED)
         self.assertFalse(target.exists())
 
+    def test_embedded_zip_can_fall_back_in_the_same_layer_directory(self):
+        head = b'\x00\x00\x00\x08ftyp'
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w') as package:
+            package.writestr('content.txt', 'payload')
+        video = self.file('video.mp4', head + data.getvalue())
+        task = self.extraction(video)
+        task.engine.pref = 'auto'
+        task.engine.found = {'7zip': str(self.file('7z.exe'))}
+        calls = []
+
+        def extract(archive, outdir, password, *, fmt, step, embedded_zip=False):
+            calls.append((Path(archive), outdir, embedded_zip))
+            if embedded_zip:
+                raise mx.AppError(mx.ErrorCode.EXTRACT_FAILED)
+            self.assertEqual(Path(archive).read_bytes(), data.getvalue())
+            return ['content.txt']
+
+        task._try_passwords = extract
+        files, directory = task._run_one_step(video, self.directory, 'auto', 'zip', None, 1, None)
+        self.assertEqual(files, ['content.txt'])
+        self.assertEqual(calls[0], (video, directory, True))
+        self.assertEqual(calls[1][1:], (directory, False))
+        self.assertFalse(calls[1][0].exists())
+
     def test_sharing_violation_is_reported_as_file_locked(self):
         source = self.file('locked.bin')
         error = PermissionError('sharing violation')
@@ -323,6 +348,16 @@ class EngineTests(WorkspaceTest):
                     self.engine._run_console_engine('bandizip', 'bz.exe', ['bz.exe'], self.archive, self.output,
                                                     None, 1)
                 self.assertEqual(error.exception.code, expected)
+
+    def test_bandizip_distinguishes_required_password(self):
+        for line in (b'ERROR: Password required', b'Error - test.bin (0xa0000020: Password is needed)'):
+            with self.subTest(line=line):
+                proc = Mock(stdout=io.BytesIO(b'bz console tool\r\n' + line + b'\r\n'))
+                proc.wait.return_value = proc.poll.return_value = 14
+                with patch.object(mx.subprocess, 'Popen', return_value=proc), self.assertRaises(mx.AppError) as error:
+                    self.engine._run_console_engine('bandizip', 'bz.exe', ['bz.exe'], self.archive, self.output,
+                                                    None, 1)
+                self.assertEqual(error.exception.code, mx.ErrorCode.PASSWORD_ENCRYPTED)
 
     def test_gui_bandizip_checks_before_running_without_password(self):
         self.engine._run_gui_engine = Mock()
@@ -674,6 +709,20 @@ class FinalOutputTests(WorkspaceTest):
 
 
 class InterfaceAndPackagingTests(WorkspaceTest):
+    def test_four_available_cpus_queue_jobs_one_at_a_time(self):
+        app = mx.MainApp.__new__(mx.MainApp)
+        app._closing = False
+        first = SimpleNamespace(thread=None, result=None, start=Mock())
+        second = SimpleNamespace(thread=None, result=None, start=Mock())
+        app._tasks = {'first': first, 'second': second}
+        with patch.object(mx.os, 'process_cpu_count', return_value=4, create=True):
+            app._dispatch_tasks()
+            first.start.assert_called_once()
+            second.start.assert_not_called()
+            first.thread, first.result = object(), {'ok': 1}
+            app._dispatch_tasks()
+            second.start.assert_called_once()
+
     def tk_root(self):
         try:
             root = tk.Tk()
