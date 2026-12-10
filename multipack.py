@@ -5,7 +5,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from multipack_core import (
     Cancelled, FORMATS, Layer, MP4_ENC_SUFFIX, PackError, create_package, normalize_output_stem,
@@ -14,41 +14,10 @@ from multipack_core import (
 from multipack_state import DEFAULT_LAYERS, PackState, last_state_path, load_state, save_state
 
 
-VERSION = '0.2.3'
+VERSION = '0.2.4'
 TITLE = f'套壳压缩 · MultiPack v{VERSION}'
 LABELS = {label: kind for kind, (label, _) in FORMATS.items()}
 ARCHIVE_FILTER = [('MultiPack 存档', '*.multipack')]
-
-
-class OutputNameDialog(simpledialog.Dialog):
-    def __init__(self, parent, stem):
-        self.stem = stem
-        super().__init__(parent, title='改名')
-
-    def body(self, parent):
-        self.entry = ttk.Entry(parent, width=40)
-        self.entry.insert(0, self.stem)
-        self.entry.pack(fill='x', padx=6, pady=(8, 3))
-        self.entry.selection_range(0, tk.END)
-        self.error = ttk.Label(parent, foreground='#a22521', wraplength=340)
-        return self.entry
-
-    def buttonbox(self):
-        row = ttk.Frame(self, padding=(6, 3, 6, 8))
-        row.pack(fill='x')
-        ttk.Button(row, text='取消', command=self.cancel).pack(side='right')
-        ttk.Button(row, text='确定', command=self.ok).pack(side='right', padx=(0, 6))
-        self.bind('<Return>', self.ok)
-        self.bind('<Escape>', self.cancel)
-
-    def validate(self):
-        try:
-            self.result = normalize_output_stem(self.entry.get())
-        except ValueError as exc:
-            self.error.configure(text=str(exc))
-            self.error.pack(anchor='w', padx=6)
-            return False
-        return True
 
 
 class MultiPack:
@@ -68,6 +37,7 @@ class MultiPack:
         self.state_timer = None
         self.source_text = tk.StringVar(value='选择要打包的文件或文件夹')
         self.destination_text = tk.StringVar(value='选择最外层文件的保存位置')
+        self.output_name = tk.StringVar(value=self.suggested_stem())
         self.status = tk.StringVar(value='就绪')
         self.visible = tk.BooleanVar()
         self.count = tk.StringVar(value='4')
@@ -160,10 +130,18 @@ class MultiPack:
 
         output = ttk.Frame(outer, style='Card.TFrame', padding=(14, 9))
         output.pack(fill='x')
-        self.add_button(output, '选择保存位置', self.pick_destination).pack(side='right')
-        self.add_button(output, '改名', self.rename_output).pack(side='right', padx=(0, 6))
-        ttk.Label(output, textvariable=self.destination_text, style='Card.TLabel',
-                  wraplength=470).pack(side='left', fill='x', expand=True)
+        output_row = ttk.Frame(output, style='Card.TFrame')
+        output_row.pack(fill='x')
+        self.add_button(output_row, '选择保存位置', self.pick_destination).pack(side='right')
+        self.output_entry = ttk.Entry(output_row, textvariable=self.output_name, width=22)
+        self.output_entry.pack(side='right', padx=(6, 6), ipady=3)
+        self.output_entry.bind('<Return>', self.commit_output_name)
+        self.output_entry.bind('<FocusOut>', self.commit_output_name)
+        self.controls.append((self.output_entry, 'normal'))
+        ttk.Label(output_row, text='文件名', style='Hint.TLabel').pack(side='right')
+        ttk.Label(output_row, textvariable=self.destination_text, style='Card.TLabel',
+                  wraplength=290).pack(side='left', fill='x', expand=True)
+        self.name_error = ttk.Label(output, style='Card.TLabel', foreground='#a22521', wraplength=540)
 
         footer = ttk.Frame(outer, style='Shell.TFrame', padding=(0, 13, 0, 0))
         footer.pack(side='bottom', fill='x')
@@ -197,6 +175,8 @@ class MultiPack:
             self.set_carrier(index, layer.carrier)
         self.refresh_sources()
         self.refresh_layers()
+        self.output_name.set(self.suggested_stem())
+        self.name_error.pack_forget()
 
     def restore_last(self):
         try:
@@ -225,6 +205,9 @@ class MultiPack:
                 self.status.set('无法保存上次配置')
 
     def save_archive(self):
+        if not self.commit_output_name():
+            self.output_entry.focus_set()
+            return
         filename = filedialog.asksaveasfilename(parent=self.root, title='保存配置存档',
                                                defaultextension='.multipack', filetypes=ARCHIVE_FILTER,
                                                initialfile='MultiPack-配置.multipack')
@@ -264,8 +247,11 @@ class MultiPack:
             self.set_sources((path,))
 
     def set_sources(self, paths):
+        valid_name = self.commit_output_name()
         self.sources = tuple(map(Path, paths))
         self.refresh_sources()
+        if valid_name:
+            self.output_name.set(self.suggested_stem())
         self.schedule_state_save()
 
     def refresh_sources(self):
@@ -340,18 +326,30 @@ class MultiPack:
             text = '选择最外层文件的保存位置'
         self.destination_text.set(text)
 
-    def rename_output(self):
-        stem = OutputNameDialog(self.root, self.suggested_stem()).result
-        if stem is None:
-            return
+    def commit_output_name(self, _event=None):
+        try:
+            stem = normalize_output_stem(self.output_name.get())
+        except ValueError as exc:
+            self.name_error.configure(text=str(exc))
+            self.name_error.pack(anchor='e', pady=(5, 0))
+            return False
+        self.name_error.pack_forget()
+        if self.output_name.get() != stem:
+            self.output_name.set(stem)
+        if stem == self.suggested_stem():
+            return True
         if self.destination is None:
             self.draft_stem = stem
         else:
             self.destination = self.destination.with_name(stem + self.extension())
         self.refresh_destination_label()
         self.schedule_state_save()
+        return True
 
     def pick_destination(self):
+        if not self.commit_output_name():
+            self.output_entry.focus_set()
+            return False
         ext = self.extension()
         if self.destination is None:
             folder = self.sources[0].parent if self.sources else Path.cwd()
@@ -364,12 +362,16 @@ class MultiPack:
         if path:
             self.destination = package_destination(Path(path), ext)
             self.draft_stem = None
+            self.output_name.set(self.suggested_stem())
             self.refresh_destination_label()
             self.schedule_state_save()
         return bool(path)
 
     def start(self):
         if self.stop is not None or not self.sources:
+            return
+        if not self.commit_output_name():
+            self.output_entry.focus_set()
             return
         if self.destination is None or os.path.lexists(self.destination):
             if not self.pick_destination():
@@ -456,6 +458,7 @@ class MultiPack:
 
     def close(self):
         if self.stop is None:
+            self.commit_output_name()
             self.flush_state_save()
             self.root.destroy()
         elif messagebox.askyesno('退出', '取消当前打包并退出吗？', parent=self.root):
