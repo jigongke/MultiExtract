@@ -14,29 +14,24 @@ from multipack_core import (
 from multipack_state import DEFAULT_LAYERS, PackState, last_state_path, load_state, save_state
 
 
-VERSION = '0.2.2'
+VERSION = '0.2.3'
 TITLE = f'套壳压缩 · MultiPack v{VERSION}'
 LABELS = {label: kind for kind, (label, _) in FORMATS.items()}
 ARCHIVE_FILTER = [('MultiPack 存档', '*.multipack')]
 
 
 class OutputNameDialog(simpledialog.Dialog):
-    def __init__(self, parent, stem, suffixes):
-        self.stem = tk.StringVar(parent, value=stem)
-        self.preview = tk.StringVar(parent)
-        self.suffixes = suffixes
+    def __init__(self, parent, stem):
+        self.stem = stem
         super().__init__(parent, title='改名')
-        self.stem.trace_remove('write', self.preview_trace)
 
     def body(self, parent):
-        ttk.Label(parent, text='输出主名').pack(anchor='w')
-        entry = ttk.Entry(parent, textvariable=self.stem, width=44)
-        entry.pack(fill='x', pady=(4, 12))
-        entry.selection_range(0, tk.END)
-        ttk.Label(parent, textvariable=self.preview, justify='left', wraplength=400).pack(anchor='w')
-        self.preview_trace = self.stem.trace_add('write', self.update_preview)
-        self.update_preview()
-        return entry
+        self.entry = ttk.Entry(parent, width=40)
+        self.entry.insert(0, self.stem)
+        self.entry.pack(fill='x', padx=6, pady=(8, 3))
+        self.entry.selection_range(0, tk.END)
+        self.error = ttk.Label(parent, foreground='#a22521', wraplength=340)
+        return self.entry
 
     def buttonbox(self):
         row = ttk.Frame(self, padding=(6, 3, 6, 8))
@@ -46,18 +41,12 @@ class OutputNameDialog(simpledialog.Dialog):
         self.bind('<Return>', self.ok)
         self.bind('<Escape>', self.cancel)
 
-    def update_preview(self, *_):
-        try:
-            stem = normalize_output_stem(self.stem.get())
-        except ValueError as exc:
-            self.preview.set(str(exc))
-        else:
-            self.preview.set('\n'.join(f'第 {i} 层 · {stem}{suffix}' for i, suffix in enumerate(self.suffixes, 1)))
-
     def validate(self):
         try:
-            self.result = normalize_output_stem(self.stem.get())
-        except ValueError:
+            self.result = normalize_output_stem(self.entry.get())
+        except ValueError as exc:
+            self.error.configure(text=str(exc))
+            self.error.pack(anchor='w', padx=6)
             return False
         return True
 
@@ -286,15 +275,11 @@ class MultiPack:
         self.source_text.set(names or '选择要打包的文件或文件夹')
         self.go.configure(state='normal' if self.sources else 'disabled')
 
-    def layer_suffixes(self):
-        kinds = [LABELS[fmt.get()] for _, fmt, _, _, _ in self.rows[:int(self.count.get())]]
-        suffixes = [f'.{FORMATS[kind][1]}' for kind in kinds]
-        if kinds[-2:] == ['mp4', 'enc']:
-            suffixes[-1] = MP4_ENC_SUFFIX
-        return suffixes
-
     def extension(self):
-        return self.layer_suffixes()[-1]
+        kinds = [LABELS[fmt.get()] for _, fmt, _, _, _ in self.rows[:int(self.count.get())]]
+        if kinds[-2:] == ['mp4', 'enc']:
+            return MP4_ENC_SUFFIX
+        return '.' + FORMATS[kinds[-1]][1]
 
     def refresh_layers(self):
         count = int(self.count.get())
@@ -356,7 +341,7 @@ class MultiPack:
         self.destination_text.set(text)
 
     def rename_output(self):
-        stem = OutputNameDialog(self.root, self.suggested_stem(), self.layer_suffixes()).result
+        stem = OutputNameDialog(self.root, self.suggested_stem()).result
         if stem is None:
             return
         if self.destination is None:
