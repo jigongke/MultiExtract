@@ -1,5 +1,6 @@
 import concurrent.futures
 from contextlib import closing, nullcontext
+import errno
 import importlib.util
 import io
 import os
@@ -244,6 +245,62 @@ class EngineTests(WorkspaceTest):
         self.assertEqual(self.engine.extract(self.archive, self.output, fmt='rar', progress_monitor=monitor),
                          [str(self.output / 'result.txt')])
         self.assertEqual([path.name for path in self.output.iterdir()], ['result.txt'])
+
+    def test_retries_cleanup_when_a_file_arrives_after_scanning_the_staging_directory(self):
+        attempts = []
+        removals = []
+        rmdir = os.rmdir
+
+        def run(exe, archive, outdir, *args):
+            attempts.append(Path(outdir))
+            (attempts[-1] / 'result.txt').write_bytes(b'complete')
+
+        def remove(path, *args, **kwargs):
+            if attempts and Path(path) == attempts[0]:
+                if not removals:
+                    (attempts[0] / 'late.txt').touch()
+                removals.append(path)
+            return rmdir(path, *args, **kwargs)
+
+        self.engine._run_winrar = run
+        with patch.object(mx.os, 'rmdir', side_effect=remove), patch.object(mx.time, 'sleep'):
+            files = self.engine.extract(self.archive, self.output, fmt='7z', staging_parent=self.directory)
+        self.assertEqual(files, [str(self.output / 'result.txt')])
+        self.assertEqual((self.output / 'result.txt').read_bytes(), b'complete')
+        self.assertEqual(len(removals), 2)
+        self.assertFalse(attempts[0].exists())
+
+    def test_persistent_cleanup_failure_preserves_password_error_and_verified_output(self):
+        attempts = []
+        log = []
+        rmdir = os.rmdir
+
+        def run(exe, archive, outdir, password, *args):
+            attempts.append(Path(outdir))
+            if password == 'wrong':
+                (attempts[-1] / 'partial.txt').touch()
+                raise mx.AppError(mx.ErrorCode.PASSWORD_WRONG)
+            (attempts[-1] / 'result.txt').write_bytes(b'complete')
+
+        def busy(path, *args, **kwargs):
+            if Path(path) in attempts:
+                error = OSError(errno.ENOTEMPTY, 'staging directory remains busy')
+                error.winerror = 145
+                raise error
+            return rmdir(path, *args, **kwargs)
+
+        self.engine._run_winrar = run
+        with patch.object(mx.os, 'rmdir', side_effect=busy), patch.object(mx.time, 'sleep'):
+            with self.assertRaises(mx.AppError) as error:
+                self.engine.extract(self.archive, self.output, password='wrong', fmt='7z',
+                                    line_cb=log.append, staging_parent=self.directory)
+            files = self.engine.extract(self.archive, self.output, password='correct', fmt='7z',
+                                        line_cb=log.append, staging_parent=self.directory)
+        self.assertEqual(error.exception.code, mx.ErrorCode.PASSWORD_WRONG)
+        self.assertEqual(files, [str(self.output / 'result.txt')])
+        self.assertEqual(list(self.output.iterdir()), [self.output / 'result.txt'])
+        self.assertTrue(all(path.parent == self.directory and path.exists() for path in attempts))
+        self.assertEqual(sum('临时解压目录未能清理' in line for line in log), 2)
 
     def test_output_tree_rejects_symlink_and_does_not_publish_other_files(self):
         target = self.file('target.txt')

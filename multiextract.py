@@ -31,6 +31,7 @@ v3.2（历史）：
 
 import sys, os, time, json, math, zipfile, base64, shutil, subprocess, queue, threading, traceback, logging, re, tempfile
 import webbrowser
+import errno
 from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from copy import copy
@@ -70,7 +71,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.6.4"
+APP_VERSION = "3.6.5"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -878,8 +879,32 @@ class EngineManager:
         return head
 
     # ---------- 解压 ----------
+    @staticmethod
+    @contextmanager
+    def _extraction_attempt(staging_parent, line_cb):
+        staging = tempfile.TemporaryDirectory(prefix='.尝试-', dir=staging_parent)
+        try:
+            yield staging.name
+        finally:
+            cleanup_error = None
+            for delay in (0, .05, .15, .30):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    staging.cleanup()
+                except OSError as exc:
+                    cleanup_error = exc
+                    if (exc.errno != errno.ENOTEMPTY and getattr(exc, 'winerror', None) != 145
+                            and not is_file_locked_error(exc)):
+                        break
+                else:
+                    cleanup_error = None
+                    break
+            if cleanup_error is not None and line_cb:
+                line_cb(f'警告：临时解压目录未能清理，已留在 {staging.name}（{cleanup_error}）')
+
     def extract(self, archive, outdir, password=None, fmt=None, line_cb=None,
-                timeout_min=180, cancel_event=None, progress_monitor=None, *, zip_offset=None):
+                timeout_min=180, cancel_event=None, progress_monitor=None, *, zip_offset=None, staging_parent=None):
         if not self.available:
             raise AppError(ErrorCode.ENGINE_NOT_FOUND)
         order = ['7zip'] if zip_offset is not None else self.engine_order(fmt)
@@ -907,7 +932,7 @@ class EngineManager:
             if line_cb:
                 line_cb('引擎: %s → %s' % (ENGINE_LABELS.get(key, key), os.path.basename(exe)))
             # 每次重试从空目录开始。失败的引擎可能留下不完整的文件。
-            with tempfile.TemporaryDirectory(prefix='.尝试-', dir=outdir) as tmp:
+            with self._extraction_attempt(staging_parent if staging_parent is not None else outdir, line_cb) as tmp:
                 try:
                     runners[key](exe, archive, tmp, password, line_cb,
                                  timeout_min, cancel_event, progress_monitor)
@@ -3789,7 +3814,8 @@ class ExtractionTask:
                     files = self.engine.extract(
                         archive, outdir, password=p, fmt=fmt,
                         line_cb=lambda s: self._log('    ' + s),
-                        cancel_event=self.cancel_event, progress_monitor=monitor, zip_offset=zip_offset)
+                        cancel_event=self.cancel_event, progress_monitor=monitor, zip_offset=zip_offset,
+                        staging_parent=self.outdir)
                 finally:
                     monitor.stop()
             except AppError as exc:
