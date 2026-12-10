@@ -9,6 +9,18 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+MAX_FEEDBACK_LOG_BYTES = 128 * 1024
+
+
+def feedback_log_text(text):
+    encoded = text.encode('utf-8', errors='replace')
+    if len(encoded) <= MAX_FEEDBACK_LOG_BYTES:
+        return encoded.decode('utf-8')
+    marker = '［日志过长，以下为末尾部分］\n'
+    tail_size = MAX_FEEDBACK_LOG_BYTES - len(marker.encode('utf-8'))
+    return marker + encoded[-tail_size:].decode('utf-8', errors='ignore')
+
+
 def _url(url):
     parts = urlsplit(url)
     if parts.username or parts.password or not parts.hostname or parts.fragment:

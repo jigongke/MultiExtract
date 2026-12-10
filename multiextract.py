@@ -276,7 +276,7 @@ def deep_scan(fp, max_scan_mb=1024, cancel_event=None):
     return found
 
 
-def split_file(src, dst, offset, cancel_event=None):
+def split_file(src, dst, offset, cancel_event=None, *, progress_cb=None):
     """从 src 的 offset 处切出数据写到 dst。
 
     改动(FIX-C4b)：原实现无取消检查 —— 切 1GB 文件要循环 256 次，
@@ -286,6 +286,11 @@ def split_file(src, dst, offset, cancel_event=None):
     try:
         with open(src, 'rb') as fin, open(dst, 'wb') as fout:
             fin.seek(offset)
+            if progress_cb:
+                total = max(0, os.fstat(fin.fileno()).st_size - offset)
+                copied = 0
+                started = last_report = time.monotonic()
+                progress_cb(0, total, 0)
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     fout.close()
@@ -298,6 +303,14 @@ def split_file(src, dst, offset, cancel_event=None):
                 if not b:
                     break
                 fout.write(b)
+                if progress_cb:
+                    copied += len(b)
+                    now = time.monotonic()
+                    if copied < total and now - last_report >= .25:
+                        progress_cb(copied, total, now - started)
+                        last_report = now
+        if progress_cb:
+            progress_cb(copied, total, time.monotonic() - started)
     except AppError:
         raise
     except OSError as e:
@@ -3688,8 +3701,20 @@ class ExtractionTask:
                     self._log('  直接读取失败，改用临时 ZIP。')
             with tempfile.TemporaryDirectory(prefix='.内嵌ZIP-', dir=outdir) as staging:
                 staged = os.path.join(staging, Path(filepath).with_suffix('.zip').name)
-                split_file(filepath, staged, zip_offset, cancel_event=self.cancel_event)
-                files = self._try_passwords(staged, layer_dir, pw, fmt='zip', step=step_i)
+                copy_share = 25
+
+                def report_copy(copied, total, elapsed):
+                    ratio = min(1, copied / max(1, total))
+                    speed = f' · {copied / (1024 * 1024 * elapsed):.1f} MiB/s' if elapsed >= .25 else ''
+                    self._update_file_progress(copy_share * ratio, '',
+                                               f'正在切出内嵌 ZIP {ratio:.0%}（{get_file_size_str(copied)} / '
+                                               f'{get_file_size_str(total)}）{speed}')
+
+                started = time.monotonic()
+                split_file(filepath, staged, zip_offset, cancel_event=self.cancel_event, progress_cb=report_copy)
+                self._log(f'  已切出内嵌 ZIP（耗时 {time.monotonic() - started:.1f} 秒），开始解压。')
+                self._update_file_progress(copy_share, '', '内嵌 ZIP 已就绪，正在启动解压引擎…')
+                files = self._try_passwords(staged, layer_dir, pw, fmt='zip', step=step_i, progress_start=copy_share)
             return files, layer_dir
 
         head = is_multipart_first_volume(filepath) or sniff_header(filepath) or current_fmt
@@ -3767,7 +3792,7 @@ class ExtractionTask:
                 self._log(f'  已暂存并更换扩展名: {os.path.basename(archive)}')
             yield archive
 
-    def _try_passwords(self, archive, outdir, pw, fmt, step, *, zip_offset=None):
+    def _try_passwords(self, archive, outdir, pw, fmt, step, *, zip_offset=None, progress_start=0):
         # v3.3: 进度监控对所有引擎都生效
         #   · 命令行引擎 → 解析引擎输出的百分比
         #   · 图形界面引擎 → 按输出体积增长估算
@@ -3783,10 +3808,14 @@ class ExtractionTask:
             self._log('  包内解压后总大小 %s → 进度条按精确百分比显示。'
                       % get_file_size_str(expected))
 
+        def report_progress(percent, speed, status):
+            self._update_file_progress(progress_start + (100 - progress_start) * float(percent or 0) / 100,
+                                       speed, status)
+
         monitor = ExtractProgressMonitor(
             archive_size=archive_size,
             outdir=outdir,
-            progress_cb=self._update_file_progress,
+            progress_cb=report_progress,
             cancel_event=self.cancel_event,
             expected_size=expected,
             ratio_hint=self.ratio_hint,
@@ -3825,7 +3854,7 @@ class ExtractionTask:
                                     ErrorCode.EXTRACT_NO_OUTPUT):
                     raise
                 last_password_error = exc
-                self._update_file_progress(0, '', '')
+                self._update_file_progress(progress_start, '', '')
                 continue
 
             self._update_file_progress(100, '', '解压完成 ✓')
@@ -3892,7 +3921,7 @@ class MainApp:
 
         resource_dir = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
         self.service = ServiceControls(self.root, APP_VERSION, service_url(resource_dir),
-                                       self._selected_error_code)
+                                       self._selected_error_code, self._selected_feedback_log)
         # 外观管理器（主题 / 字体 / 背景图）；必须在建控件前初始化
         self.appearance = Appearance(self.root, self.settings)
         self.set_window_icon(self.root)
@@ -5584,6 +5613,15 @@ class MainApp:
     def _selected_error_code(self):
         result = self.task_history.result(self.file_var.get())
         return result.get('error_code') if result else None
+
+    def _selected_feedback_log(self):
+        task = self._selected_task()
+        if task is not None:
+            lines, _ = task.log_since(0)
+        else:
+            source = self.file_var.get()
+            lines = self._completed_logs.get(self._source_key(source), ()) if source else ()
+        return '\n'.join(lines)
 
     def _open_selected_result(self):
         path = self._selected_output()

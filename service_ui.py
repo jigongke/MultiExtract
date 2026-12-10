@@ -7,7 +7,7 @@ from tkinter import messagebox, ttk
 from uuid import uuid4
 import webbrowser
 
-from service_client import check_update, send_feedback
+from service_client import check_update, feedback_log_text, send_feedback
 
 
 def _run_request(events, operation, request, *args):
@@ -20,9 +20,10 @@ def _run_request(events, operation, request, *args):
 
 
 class ServiceControls:
-    def __init__(self, root, version, url, current_error):
+    def __init__(self, root, version, url, current_error, current_log):
         self.root, self.version, self.url = root, version, url
         self.current_error = current_error
+        self.current_log = current_log
         self.events = Queue()
         self.checking = False
         self.manual = False
@@ -103,8 +104,8 @@ class FeedbackForm:
         self.window = window = tk.Toplevel(service.root)
         window.title('问题反馈')
         window.transient(service.root)
-        window.geometry('540x340')
-        window.minsize(420, 290)
+        window.geometry('540x365')
+        window.minsize(420, 315)
         frame = ttk.Frame(window, padding=14)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text='请描述遇到的问题和复现步骤。请勿填写解压密码。').pack(anchor='w')
@@ -115,6 +116,13 @@ class FeedbackForm:
         if self.error:
             ttk.Checkbutton(frame, text=f'附上当前任务的错误代码 {self.error}',
                             variable=self.include_error).pack(anchor='w')
+        self.task_log = feedback_log_text(service.current_log())
+        self.include_log = tk.BooleanVar(master=window, value=bool(self.task_log))
+        self.log_option = ttk.Checkbutton(frame, variable=self.include_log,
+                                          text='附上本次任务日志（可能包含文件名和路径）' if self.task_log
+                                          else '附上本次任务日志（当前任务没有日志）',
+                                          state='normal' if self.task_log else 'disabled')
+        self.log_option.pack(anchor='w')
         self.status = tk.StringVar(master=window, value='提交时会发送填写的内容及软件版本。'
                                    if service.url else '此安装包尚未配置反馈服务器。')
         ttk.Label(frame, textvariable=self.status, wraplength=380).pack(anchor='w', pady=6)
@@ -144,13 +152,16 @@ class FeedbackForm:
             self.status.set('请填写 1 到 4000 字的描述。')
             return
         error = self.error if self.include_error.get() else None
+        log = self.task_log if self.include_log.get() else None
         if (self.payload is None or self.payload['description'] != description
-                or self.payload['error'] != error):
+                or self.payload['error'] != error or self.payload.get('log') != log):
             self.payload = {'id': str(uuid4()), 'description': description, 'error': error,
                             'version': self.service.version}
+            if log:
+                self.payload['log'] = log
         self.sending = True
         self.status.set('正在提交…')
-        for widget in (self.text, self.send_button, self.close_button):
+        for widget in (self.text, self.send_button, self.close_button, self.log_option):
             widget.configure(state='disabled')
         Thread(target=_run_request, args=(self.service.events, 'feedback', send_feedback,
                                          self.service.url, self.payload), daemon=True).start()
@@ -162,6 +173,8 @@ class FeedbackForm:
             self.status.set('提交失败。内容已保留，可以重试。')
             self.text.configure(state='normal')
             self.send_button.configure(state='normal')
+            if self.task_log:
+                self.log_option.configure(state='normal')
         else:
             self.ticket_number = ticket_number
             self.status.set(f'工单已创建。查询编号 {ticket_number}')

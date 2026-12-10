@@ -13,7 +13,7 @@ from threading import BoundedSemaphore
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from service_client import validate_release, version_tuple
+from service_client import MAX_FEEDBACK_LOG_BYTES, validate_release, version_tuple
 from ticket_store import TicketStore
 from ticket_web import TicketWeb
 
@@ -35,7 +35,10 @@ def _feedback(data):
     description.encode('utf-8')
     if error is not None and (not isinstance(error, str) or not re.fullmatch(r'ERR_[A-Z_0-9]{1,80}', error)):
         raise ValueError('invalid error code')
-    return report_id, version, description.strip(), error
+    log = data.get('log')
+    if log is not None and (not isinstance(log, str) or not 1 <= len(log.encode('utf-8')) <= MAX_FEEDBACK_LOG_BYTES):
+        raise ValueError('invalid feedback log')
+    return report_id, version, description.strip(), error, log
 
 
 class Service(ThreadingHTTPServer):
@@ -188,15 +191,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if not 1 <= length <= 32768:
+            if not 1 <= length <= 1024 * 1024:
                 self._respond(413, {'error': 'invalid body size'})
                 return
-            report_id, version, description, error = _feedback(json.loads(self.rfile.read(length)))
+            report_id, version, description, error, log = _feedback(json.loads(self.rfile.read(length)))
         except (ValueError, TimeoutError):
             self._respond(400, {'error': 'invalid feedback'})
             return
         try:
-            ticket = self.server.tickets.submit(report_id, version, description, error)
+            ticket = self.server.tickets.submit(report_id, version, description, error, log)
         except sqlite3.Error:
             self._respond(503, {'error': 'feedback unavailable'})
             return

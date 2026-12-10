@@ -34,6 +34,7 @@ a { color: #185b9a; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .muted, time { color: #4e6074; font-size: .92rem; }
 .body { white-space: pre-wrap; overflow-wrap: anywhere; margin: 10px 0; }
+.task-log { max-height: 30rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .state { display: inline-block; padding: 4px 9px; border-radius: 6px; background: #e8eef5; font-size: .9rem; }
 .state-open { background: #fff1d6; } .state-in_progress { background: #dbedff; } .state-resolved { background: #d8f3e6; }
 label { display: block; margin: 10px 0 5px; font-weight: 600; }
@@ -207,11 +208,14 @@ class TicketWeb:
                           for key, label in STATES.items())
         checked = 'checked' if record['published'] else ''
         notice = f'<p class="notice">{escape(message)}</p>' if message else ''
+        log = self.store.get_log(record['feedback_id'])
+        attachment = (f'<details class="panel"><summary>本次任务日志（仅管理员可见）</summary>'
+                      f'<pre class="task-log">{escape(log)}</pre></details>') if log else ''
         body = f'''<section class="panel">
 <div class="row">{_state(selected)}<span class="muted">收到于 {_format_time(record['received'])}（北京时间）</span></div>
 <p>查询编号 <code>{escape(record['code'])}</code></p>
 <p class="muted">版本 {escape(record['version'])} · 错误代码 {escape(record['error'] or '未附带')}</p>
-<p class="body">{escape(record['description'])}</p></section>
+<p class="body">{escape(record['description'])}</p></section>{attachment}
 <form method="post" action="/admin/tickets/{number}" class="panel">{_csrf(csrf)}{notice}
 <label for="state">状态</label><select id="state" name="state">{options}</select>
 <label for="reply">回复给提交者</label>

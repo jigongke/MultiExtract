@@ -159,6 +159,16 @@ class ArchiveDetectionTests(WorkspaceTest):
         self.assertEqual(error.exception.code, mx.ErrorCode.CANCELLED)
         self.assertFalse(target.exists())
 
+    def test_split_file_reports_bytes_from_the_zip_offset(self):
+        source = self.file('source', b'carrier' + b'x' * (5 * 1024 * 1024))
+        target = self.directory / 'zip-data'
+        report = Mock()
+        with patch.object(mx.time, 'monotonic', side_effect=[0, 1, 2, 3]):
+            mx.split_file(source, target, len(b'carrier'), progress_cb=report)
+        total = 5 * 1024 * 1024
+        self.assertEqual(report.call_args_list, [call(0, total, 0), call(4 * 1024 * 1024, total, 1), call(total, total, 3)])
+        self.assertEqual(target.read_bytes(), source.read_bytes()[len(b'carrier'):])
+
     def test_embedded_zip_can_fall_back_in_the_same_layer_directory(self):
         head = b'\x00\x00\x00\x08ftyp'
         data = io.BytesIO()
@@ -170,10 +180,11 @@ class ArchiveDetectionTests(WorkspaceTest):
         task.engine.found = {'7zip': str(self.file('7z.exe'))}
         calls = []
 
-        def extract(archive, outdir, password, *, fmt, step, zip_offset=None):
+        def extract(archive, outdir, password, *, fmt, step, zip_offset=None, progress_start=0):
             calls.append((Path(archive), outdir, zip_offset))
             if zip_offset is not None:
                 raise mx.AppError(mx.ErrorCode.EXTRACT_FAILED)
+            self.assertEqual(progress_start, 25)
             self.assertEqual(Path(archive).read_bytes(), data.getvalue())
             return ['content.txt']
 
@@ -824,6 +835,28 @@ class InterfaceAndPackagingTests(WorkspaceTest):
 
         self.addCleanup(cancel_callbacks)
         return app
+
+    def test_feedback_checks_only_the_selected_task_log_by_default_and_allows_opt_out(self):
+        app = self.workbench()
+        app.service.url = 'http://127.0.0.1:9'
+        source = str(self.file('chosen.7z'))
+        other = str(self.file('other.7z'))
+        app.file_var.set(source)
+        app._completed_logs[app._source_key(source)] = ('chosen task', 'the error')
+        app._completed_logs[app._source_key(other)] = ('other task',)
+        app.service.open_feedback()
+        form = app.service.feedback
+        self.assertTrue(form.include_log.get())
+        form.text.insert('1.0', 'feedback test')
+        with patch('service_ui.Thread'):
+            form.send_button.invoke()
+            self.assertEqual(form.payload['log'], 'chosen task\nthe error')
+            original_id = form.payload['id']
+            form.finish(None, 'forced test failure')
+            form.log_option.invoke()
+            form.send_button.invoke()
+        self.assertNotIn('log', form.payload)
+        self.assertNotEqual(form.payload['id'], original_id)
 
     def test_dwm_applies_colors_and_corners_with_legacy_dark_mode_fallback(self):
         window = Mock()

@@ -44,6 +44,9 @@ class TicketStore:
                 public_summary TEXT NOT NULL DEFAULT '',
                 published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1))
             )''')
+            db.execute('''CREATE TABLE IF NOT EXISTS feedback_logs (
+                feedback_id TEXT PRIMARY KEY REFERENCES feedback(id), content TEXT NOT NULL
+            )''')
             missing = db.execute('''SELECT feedback.id, feedback.received FROM feedback
                                     LEFT JOIN tickets ON feedback.id=tickets.feedback_id
                                     WHERE tickets.number IS NULL ORDER BY feedback.received, feedback.id''').fetchall()
@@ -51,14 +54,17 @@ class TicketStore:
                               ON CONFLICT(feedback_id) DO NOTHING''',
                            ((report_id, _ticket_code(), received) for report_id, received in missing))
 
-    def submit(self, report_id, version, description, error):
+    def submit(self, report_id, version, description, error, log=None):
         received = now()
         with closing(self.connect()) as db, db:
-            db.execute('INSERT OR IGNORE INTO feedback VALUES (?, ?, ?, ?, ?)',
-                       (report_id, received, version, description, error))
-            stored = db.execute('SELECT version, description, error FROM feedback WHERE id=?',
-                                (report_id,)).fetchone()
-            if stored != (version, description, error):
+            inserted = db.execute('INSERT OR IGNORE INTO feedback VALUES (?, ?, ?, ?, ?)',
+                                  (report_id, received, version, description, error))
+            if inserted.rowcount and log is not None:
+                db.execute('INSERT INTO feedback_logs (feedback_id, content) VALUES (?, ?)', (report_id, log))
+            stored = db.execute('''SELECT feedback.version, feedback.description, feedback.error, feedback_logs.content
+                                   FROM feedback LEFT JOIN feedback_logs ON feedback_logs.feedback_id = feedback.id
+                                   WHERE feedback.id=?''', (report_id,)).fetchone()
+            if stored != (version, description, error, log):
                 return None
             db.execute('''INSERT INTO tickets(feedback_id, code, updated) VALUES (?, ?, ?)
                           ON CONFLICT(feedback_id) DO NOTHING''',
@@ -77,6 +83,11 @@ class TicketStore:
 
     def get(self, number):
         return self._record('tickets.number=?', number)
+
+    def get_log(self, feedback_id):
+        with closing(self.connect()) as db:
+            row = db.execute('SELECT content FROM feedback_logs WHERE feedback_id=?', (feedback_id,)).fetchone()
+            return row[0] if row is not None else None
 
     def _record(self, clause, value):
         with closing(self.connect()) as db:
