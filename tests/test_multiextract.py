@@ -312,6 +312,18 @@ class EngineTests(WorkspaceTest):
         self.assertIn('archive error', str(error.exception))
         log.assert_not_called()
 
+    def test_bandizip_invalid_password_is_classified_by_diagnostic(self):
+        for line, expected in ((b'ERROR: Invalid password', mx.ErrorCode.PASSWORD_WRONG),
+                               (b'ERROR: Invalid archive', mx.ErrorCode.EXTRACT_FAILED)):
+            with self.subTest(line=line):
+                stdout = io.BytesIO(b'bz 8.0(Beta,x64)\r\nExtracting archive: sample.7z\r\n' + line + b'\r\n')
+                proc = Mock(stdout=stdout)
+                proc.wait.return_value = proc.poll.return_value = 14
+                with patch.object(mx.subprocess, 'Popen', return_value=proc), self.assertRaises(mx.AppError) as error:
+                    self.engine._run_console_engine('bandizip', 'bz.exe', ['bz.exe'], self.archive, self.output,
+                                                    None, 1)
+                self.assertEqual(error.exception.code, expected)
+
     def test_gui_bandizip_checks_before_running_without_password(self):
         self.engine._run_gui_engine = Mock()
         with self.assertRaises(mx.AppError) as error:

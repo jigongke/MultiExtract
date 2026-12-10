@@ -69,7 +69,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.6.2"
+APP_VERSION = "3.6.3"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -184,7 +184,7 @@ def is_link_or_junction(path):
 
 # 密码错误关键词
 PASSWORD_ERROR_KEYWORDS = [
-    'wrong password', 'incorrect password', 'bad password',
+    'wrong password', 'incorrect password', 'bad password', 'error: invalid password',
     'password错误', '密码错误', '密码不对', 'wrong archive password',
     'archive is encrypted', 'file is encrypted',
 ]
