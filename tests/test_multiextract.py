@@ -169,9 +169,9 @@ class ArchiveDetectionTests(WorkspaceTest):
         task.engine.found = {'7zip': str(self.file('7z.exe'))}
         calls = []
 
-        def extract(archive, outdir, password, *, fmt, step, embedded_zip=False):
-            calls.append((Path(archive), outdir, embedded_zip))
-            if embedded_zip:
+        def extract(archive, outdir, password, *, fmt, step, zip_offset=None):
+            calls.append((Path(archive), outdir, zip_offset))
+            if zip_offset is not None:
                 raise mx.AppError(mx.ErrorCode.EXTRACT_FAILED)
             self.assertEqual(Path(archive).read_bytes(), data.getvalue())
             return ['content.txt']
@@ -179,8 +179,8 @@ class ArchiveDetectionTests(WorkspaceTest):
         task._try_passwords = extract
         files, directory = task._run_one_step(video, self.directory, 'auto', 'zip', None, 1, None)
         self.assertEqual(files, ['content.txt'])
-        self.assertEqual(calls[0], (video, directory, True))
-        self.assertEqual(calls[1][1:], (directory, False))
+        self.assertEqual(calls[0], (video, directory, len(head)))
+        self.assertEqual(calls[1][1:], (directory, None))
         self.assertFalse(calls[1][0].exists())
 
     def test_sharing_violation_is_reported_as_file_locked(self):
@@ -358,6 +358,22 @@ class EngineTests(WorkspaceTest):
                     self.engine._run_console_engine('bandizip', 'bz.exe', ['bz.exe'], self.archive, self.output,
                                                     None, 1)
                 self.assertEqual(error.exception.code, mx.ErrorCode.PASSWORD_ENCRYPTED)
+
+    def test_direct_zip_requires_the_offset_from_the_central_directory(self):
+        for reported in ('Offset = 17', None, 'Offset = 42'):
+            with self.subTest(reported=reported):
+                def console(*args):
+                    self.assertIn('-tzip', args[2])
+                    if reported:
+                        args[-1](reported)
+
+                with patch.object(self.engine, '_run_console_engine', side_effect=console):
+                    if reported == 'Offset = 42':
+                        self.engine._run_7z('7z.exe', self.archive, str(self.output), None, None, 1, None, zip_offset=42)
+                    else:
+                        with self.assertRaises(mx.AppError) as error:
+                            self.engine._run_7z('7z.exe', self.archive, str(self.output), None, None, 1, None, zip_offset=42)
+                        self.assertEqual(error.exception.code, mx.ErrorCode.EXTRACT_FAILED)
 
     def test_gui_bandizip_checks_before_running_without_password(self):
         self.engine._run_gui_engine = Mock()

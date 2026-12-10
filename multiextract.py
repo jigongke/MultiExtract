@@ -879,17 +879,17 @@ class EngineManager:
 
     # ---------- 解压 ----------
     def extract(self, archive, outdir, password=None, fmt=None, line_cb=None,
-                timeout_min=180, cancel_event=None, progress_monitor=None, *, embedded_zip=False):
+                timeout_min=180, cancel_event=None, progress_monitor=None, *, zip_offset=None):
         if not self.available:
             raise AppError(ErrorCode.ENGINE_NOT_FOUND)
-        order = ['7zip'] if embedded_zip else self.engine_order(fmt)
+        order = ['7zip'] if zip_offset is not None else self.engine_order(fmt)
         if not order:
             raise AppError(ErrorCode.ENGINE_NOT_FOUND)
 
         runners = {
             'unrar': self._run_unrar,
             'winrar': self._run_winrar,
-            '7zip': partial(self._run_7z, zip_only=True) if embedded_zip else self._run_7z,
+            '7zip': partial(self._run_7z, zip_offset=zip_offset),
             'bandizip': self._run_bandizip,
         }
         last = None
@@ -964,15 +964,36 @@ class EngineManager:
                                         cancel_event, timeout_min, progress_monitor, line_cb)
 
     def _run_7z(self, exe, archive, outdir, password, line_cb, timeout_min,
-                cancel_event, progress_monitor=None, *, zip_only=False):
+                cancel_event, progress_monitor=None, *, zip_offset=None):
         cmd = [exe, 'x', '-y', '-bd', '-bsp1', '-sccUTF-8', '-o' + outdir.rstrip('\\/')]
-        if zip_only:
+        if zip_offset is not None:
             cmd.append('-tzip')
         # 始终给出 -p，避免 7-Zip 交互式索要密码而卡住
         cmd.append('-p' + (password or ''))
         cmd += ['--', archive]
-        return self._run_console_engine('7zip', exe, cmd, archive, outdir,
-                                        cancel_event, timeout_min, progress_monitor, line_cb)
+        if zip_offset is None:
+            return self._run_console_engine('7zip', exe, cmd, archive, outdir,
+                                            cancel_event, timeout_min, progress_monitor, line_cb)
+
+        offset_confirmed = False
+
+        def check_offset(line):
+            nonlocal offset_confirmed
+            if match := re.fullmatch(r'Offset = ([0-9]+)', line):
+                if int(match[1]) != zip_offset:
+                    raise AppError(ErrorCode.EXTRACT_FAILED, '7-Zip 读取的 ZIP 偏移与中央目录不一致')
+                offset_confirmed = True
+            if line_cb:
+                line_cb(line)
+
+        try:
+            self._run_console_engine('7zip', exe, cmd, archive, outdir,
+                                     cancel_event, timeout_min, progress_monitor, check_offset)
+        except AppError as exc:
+            if exc.code != ErrorCode.PASSWORD_WRONG or offset_confirmed:
+                raise
+        if not offset_confirmed:
+            raise AppError(ErrorCode.EXTRACT_FAILED, '7-Zip 未确认内嵌 ZIP 的偏移')
 
     def _run_bandizip(self, exe, archive, outdir, password, line_cb, timeout_min,
                       cancel_event, progress_monitor=None):
@@ -3631,7 +3652,7 @@ class ExtractionTask:
             if self.engine.pref in ('auto', '7zip') and os.path.isfile(self.engine.found.get('7zip', '')):
                 try:
                     self._log('  使用 7-Zip 直接读取内嵌 ZIP。')
-                    files = self._try_passwords(filepath, layer_dir, pw, fmt='zip', step=step_i, embedded_zip=True)
+                    files = self._try_passwords(filepath, layer_dir, pw, fmt='zip', step=step_i, zip_offset=zip_offset)
                     return files, layer_dir
                 except _UnsafeExtractionOutput:
                     raise
@@ -3721,7 +3742,7 @@ class ExtractionTask:
                 self._log(f'  已暂存并更换扩展名: {os.path.basename(archive)}')
             yield archive
 
-    def _try_passwords(self, archive, outdir, pw, fmt, step, *, embedded_zip=False):
+    def _try_passwords(self, archive, outdir, pw, fmt, step, *, zip_offset=None):
         # v3.3: 进度监控对所有引擎都生效
         #   · 命令行引擎 → 解析引擎输出的百分比
         #   · 图形界面引擎 → 按输出体积增长估算
@@ -3768,11 +3789,11 @@ class ExtractionTask:
                     files = self.engine.extract(
                         archive, outdir, password=p, fmt=fmt,
                         line_cb=lambda s: self._log('    ' + s),
-                        cancel_event=self.cancel_event, progress_monitor=monitor, embedded_zip=embedded_zip)
+                        cancel_event=self.cancel_event, progress_monitor=monitor, zip_offset=zip_offset)
                 finally:
                     monitor.stop()
             except AppError as exc:
-                if embedded_zip and exc.code == ErrorCode.EXTRACT_NO_OUTPUT:
+                if zip_offset is not None and exc.code == ErrorCode.EXTRACT_NO_OUTPUT:
                     raise
                 if exc.code not in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED,
                                     ErrorCode.EXTRACT_NO_OUTPUT):
