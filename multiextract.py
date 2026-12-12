@@ -71,7 +71,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.6.5"
+APP_VERSION = "3.6.6"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -190,6 +190,7 @@ PASSWORD_ERROR_KEYWORDS = [
     'password错误', '密码错误', '密码不对', 'wrong archive password',
     'archive is encrypted', 'file is encrypted',
 ]
+_BANDIZIP_WRONG_PASSWORD = re.compile(r'error\s*-\s+.+\s+\(0xa0000021:\s*invalid password\)', re.I)
 
 
 def sniff_header(fp):
@@ -1159,11 +1160,12 @@ class EngineManager:
                 password_error = any(kw in diagnostic for kw in PASSWORD_ERROR_KEYWORDS)
             if (key == 'unrar' and code == 11) or password_error:
                 raise AppError(ErrorCode.PASSWORD_WRONG)
-            if key == 'bandizip' and any(
-                line.casefold() == 'error: password required' or ': password is needed)' in line.casefold()
-                for line in diagnostics
-            ):
-                raise AppError(ErrorCode.PASSWORD_ENCRYPTED)
+            if key == 'bandizip':
+                if any(_BANDIZIP_WRONG_PASSWORD.fullmatch(line) for line in (*lines, *refreshes)):
+                    raise AppError(ErrorCode.PASSWORD_WRONG)
+                if any(line.casefold() == 'error: password required' or ': password is needed)' in line.casefold()
+                       for line in diagnostics):
+                    raise AppError(ErrorCode.PASSWORD_ENCRYPTED)
             tail = ' | '.join(list(diagnostics)[-6:])
             raise AppError(ErrorCode.EXTRACT_FAILED, f'引擎退出码 {code} {tail}')
 
