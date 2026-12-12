@@ -94,6 +94,7 @@ class ErrorCode:
     EXTRACT_NO_OUTPUT     = 'ERR_EXTRACT_NO_OUTPUT'
     PASSWORD_WRONG        = 'ERR_PASSWORD_WRONG'
     PASSWORD_ENCRYPTED    = 'ERR_PASSWORD_ENCRYPTED'
+    PASSWORD_OR_CORRUPT   = 'ERR_PASSWORD_OR_CORRUPT'
     FILE_NOT_FOUND        = 'ERR_FILE_NOT_FOUND'
     FILE_FORMAT_UNKNOWN   = 'ERR_FILE_FORMAT_UNKNOWN'
     DECRYPTION_FAILED     = 'ERR_DECRYPTION_FAILED'
@@ -113,6 +114,7 @@ class ErrorCode:
         EXTRACT_NO_OUTPUT:    '解压未产出文件（可能密码错误或文件损坏）',
         PASSWORD_WRONG:       '密码错误',
         PASSWORD_ENCRYPTED:   '该压缩包已加密但未提供正确密码',
+        PASSWORD_OR_CORRUPT:  '密码可能不正确，或压缩包已损坏',
         FILE_NOT_FOUND:       '文件不存在',
         FILE_FORMAT_UNKNOWN:  '不是受支持的压缩格式',
         DECRYPTION_FAILED:    '解密失败',
@@ -184,13 +186,46 @@ def is_file_locked_error(exc):
 def is_link_or_junction(path):
     return path.is_symlink() or getattr(path, 'is_junction', lambda: False)()
 
-# 密码错误关键词
-PASSWORD_ERROR_KEYWORDS = [
-    'wrong password', 'incorrect password', 'bad password', 'error: invalid password',
-    'password错误', '密码错误', '密码不对', 'wrong archive password',
-    'archive is encrypted', 'file is encrypted',
-]
-_BANDIZIP_WRONG_PASSWORD = re.compile(r'error\s*-\s+.+\s+\(0xa0000021:\s*invalid password\)', re.I)
+_PASSWORD_ERRORS = (ErrorCode.PASSWORD_ENCRYPTED, ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_OR_CORRUPT)
+_PASSWORD_EXIT_CODES = {
+    'winrar': {11: ErrorCode.PASSWORD_WRONG},
+    'unrar': {11: ErrorCode.PASSWORD_WRONG},
+    'bandizip': {14: ErrorCode.PASSWORD_WRONG, 15: ErrorCode.PASSWORD_ENCRYPTED},
+}
+# Bandisoft Ark SDK, Ark.h. These are diagnostic codes, not bz.exe exit codes.
+_BANDIZIP_PASSWORD_CODES = {
+    '0xa0000020': ErrorCode.PASSWORD_ENCRYPTED,
+    '0xa0000021': ErrorCode.PASSWORD_WRONG,
+    '0xa0000060': ErrorCode.PASSWORD_OR_CORRUPT,
+}
+_BANDIZIP_MEMBER_ERROR = re.compile(r'(?:enter password:\s*)?error\s*-\s+.+\s+\((0x[0-9a-f]{8}):[^)]*\)', re.I)
+_7ZIP_POSSIBLE_PASSWORD_ERROR = re.compile(
+    r'(?:error:\s*)?(?:crc failed in encrypted file|data error in encrypted file|'
+    r'headers error in encrypted archive)[.:]\s*wrong password\?(?:\s*:.*)?'
+    r'|(?:error:\s*(?:.+?:\s*)?)?can ?not open encrypted archive[.:]\s*wrong password\?'
+    r'|(?:error:\s*)?(?:data error|crc failed)\s*:\s*wrong password\?(?:\s*:.*)?', re.I
+)
+_PASSWORD_REQUIRED = re.compile(r'(?:error:\s*)?(?:password required|password is needed|'
+                                r'(?:archive|file) is encrypted)(?:[.!]|\s*:.*)?', re.I)
+_WRONG_PASSWORD = re.compile(
+    r'(?:error:\s*)?(?:wrong(?: archive)? password|incorrect password|bad password|invalid password)'
+    r'(?:[.!]|\s*:.*| for .+)?|(?:归档|压缩包)?(?:password错误|密码错误|密码不对)(?:[。！]|\s*[:：].*)?', re.I
+)
+
+
+def _console_password_error(key, line):
+    if key == 'bandizip':
+        if match := _BANDIZIP_MEMBER_ERROR.fullmatch(line):
+            return _BANDIZIP_PASSWORD_CODES.get(match[1].lower())
+        if not line.lower().startswith('error:'):
+            return None
+    if key == '7zip' and _7ZIP_POSSIBLE_PASSWORD_ERROR.fullmatch(line):
+        return ErrorCode.PASSWORD_OR_CORRUPT
+    if _PASSWORD_REQUIRED.fullmatch(line):
+        return ErrorCode.PASSWORD_ENCRYPTED
+    if _WRONG_PASSWORD.fullmatch(line):
+        return ErrorCode.PASSWORD_WRONG
+    return None
 
 
 def sniff_header(fp):
@@ -954,7 +989,7 @@ class EngineManager:
                 except _UnsafeExtractionOutput:
                     raise
                 except AppError as e:
-                    if e.code in (ErrorCode.CANCELLED, ErrorCode.PASSWORD_WRONG):
+                    if e.code in (ErrorCode.CANCELLED, ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_OR_CORRUPT):
                         raise
                     last = e
                     if e.code in (ErrorCode.PASSWORD_ENCRYPTED, ErrorCode.EXTRACT_NO_OUTPUT):
@@ -1029,7 +1064,7 @@ class EngineManager:
             self._run_console_engine('7zip', exe, cmd, archive, outdir,
                                      cancel_event, timeout_min, progress_monitor, check_offset)
         except AppError as exc:
-            if exc.code != ErrorCode.PASSWORD_WRONG or offset_confirmed:
+            if exc.code not in _PASSWORD_ERRORS or offset_confirmed:
                 raise
         if not offset_confirmed:
             raise AppError(ErrorCode.EXTRACT_FAILED, '7-Zip 未确认内嵌 ZIP 的偏移')
@@ -1037,10 +1072,9 @@ class EngineManager:
     def _run_bandizip(self, exe, archive, outdir, password, line_cb, timeout_min,
                       cancel_event, progress_monitor=None):
         cmd = [exe, 'x', '-y', '-o:' + outdir.rstrip('\\/')]
-        if password:
-            cmd.append('-p:' + password)
-        cmd.append(archive)
         if os.path.basename(exe).lower().startswith('bz'):
+            # An explicit empty password makes bz report missing-password diagnostics for 7z.
+            cmd.extend(('-p:' + (password or ''), archive))
             return self._run_console_engine('bandizip', exe, cmd, archive, outdir,
                                             cancel_event, timeout_min,
                                             progress_monitor, line_cb)
@@ -1055,6 +1089,9 @@ class EngineManager:
             if not safe:
                 raise AppError(ErrorCode.PASSWORD_ENCRYPTED,
                                'Bandizip 图形引擎需要提供密码或改用命令行解压引擎')
+        if password:
+            cmd.append('-p:' + password)
+        cmd.append(archive)
         return self._run_gui_engine('bandizip', exe, cmd, archive, outdir,
                                     cancel_event, timeout_min, progress_monitor, line_cb)
 
@@ -1097,7 +1134,8 @@ class EngineManager:
 
         lines = deque(maxlen=200)
         refreshes = deque(maxlen=6)
-        password_error = False
+        password_diagnostics = {}
+        truncated_archive = False
         deadline = time.monotonic() + timeout_min * 60
         out_q = queue.Queue()
         reader = threading.Thread(target=self._read_output, args=(proc, out_q), daemon=True)
@@ -1106,7 +1144,7 @@ class EngineManager:
         buf = b''
 
         def _emit(raw, complete=False, partial=False):
-            nonlocal password_error
+            nonlocal truncated_archive
             try:
                 seg = raw.decode('utf-8').strip()
             except UnicodeDecodeError:
@@ -1117,10 +1155,13 @@ class EngineManager:
                 p = percent_from_text(seg)
                 if p is not None:
                     progress_monitor.update_engine_percent(p)
+            if not partial:
+                if key == '7zip' and seg.lower() in ('unexpected end of archive', 'error: unexpected end of archive'):
+                    truncated_archive = True
+                if reason := _console_password_error(key, seg):
+                    password_diagnostics.setdefault(reason, seg)
             if complete:
                 lines.append(seg)
-                lowered = seg.lower()
-                password_error |= any(kw in lowered for kw in PASSWORD_ERROR_KEYWORDS)
                 if line_cb:
                     line_cb(seg)
             elif not partial:
@@ -1154,19 +1195,14 @@ class EngineManager:
                 proc.wait(timeout=10)
 
         if code != 0:
-            diagnostics = lines or refreshes
-            if not lines:
-                diagnostic = '\n'.join(refreshes).lower()
-                password_error = any(kw in diagnostic for kw in PASSWORD_ERROR_KEYWORDS)
-            if (key == 'unrar' and code == 11) or password_error:
-                raise AppError(ErrorCode.PASSWORD_WRONG)
-            if key == 'bandizip':
-                if any(_BANDIZIP_WRONG_PASSWORD.fullmatch(line) for line in (*lines, *refreshes)):
-                    raise AppError(ErrorCode.PASSWORD_WRONG)
-                if any(line.casefold() == 'error: password required' or ': password is needed)' in line.casefold()
-                       for line in diagnostics):
-                    raise AppError(ErrorCode.PASSWORD_ENCRYPTED)
-            tail = ' | '.join(list(diagnostics)[-6:])
+            if truncated_archive:
+                raise AppError(ErrorCode.EXTRACT_FAILED, f'引擎退出码 {code}：压缩包不完整（Unexpected end of archive）')
+            for reason in reversed(_PASSWORD_ERRORS):
+                if reason in password_diagnostics:
+                    raise AppError(reason, password_diagnostics[reason])
+            if reason := _PASSWORD_EXIT_CODES.get(key, {}).get(code):
+                raise AppError(reason)
+            tail = ' | '.join(list(lines or refreshes)[-6:])
             raise AppError(ErrorCode.EXTRACT_FAILED, f'引擎退出码 {code} {tail}')
 
     @staticmethod
@@ -1216,8 +1252,8 @@ class EngineManager:
                 self._kill_engine_processes(key, proc, line_cb)
                 proc.wait(timeout=10)
 
-        if key == 'winrar' and code == 11:
-            raise AppError(ErrorCode.PASSWORD_WRONG)
+        if key == 'winrar' and (reason := _PASSWORD_EXIT_CODES[key].get(code)):
+            raise AppError(reason)
         if code != 0:
             raise AppError(ErrorCode.EXTRACT_FAILED, f'{label} 退出码 {code}')
 
@@ -3004,6 +3040,7 @@ ERROR_FAQ_TEXT = r"""【错误码速查】
 [ERR_EXTRACT_NO_OUTPUT]     未产出文件（多为密码错误或文件损坏）
 [ERR_PASSWORD_WRONG]        密码错误
 [ERR_PASSWORD_ENCRYPTED]    压缩包已加密但未提供正确密码
+[ERR_PASSWORD_OR_CORRUPT]   密码可能不正确，或压缩包已损坏
 [ERR_FILE_NOT_FOUND]        文件不存在（路径被移动/删除）
 [ERR_FILE_FORMAT_UNKNOWN]   不是受支持的压缩格式
 [ERR_FILE_LOCKED]           文件被占用（被其他程序打开）
@@ -3501,7 +3538,7 @@ class ExtractionTask:
                     self._log(f'错误: {e}')
                     res['error'] = str(e)
                     res['error_code'] = e.code
-                    if e.code in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED):
+                    if e.code in _PASSWORD_ERRORS:
                         res['password_layer'] = step_i
                     break
                 except Exception as e:
@@ -3763,7 +3800,7 @@ class ExtractionTask:
             except AppError as exc:
                 if exc.code in (ErrorCode.CANCELLED, ErrorCode.FILE_LOCKED, ErrorCode.PERMISSION_DENIED):
                     raise
-                if exc.code in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED):
+                if exc.code in _PASSWORD_ERRORS:
                     password_error = exc
                 last_error = exc
                 self._log(f'    偏移 {offset} 尝试失败: {exc}')
@@ -3831,6 +3868,7 @@ class ExtractionTask:
             self._log(f'  第{step}层为加密 ZIP，正在尝试密码库中的密码。')
 
         last_password_error = None
+        ambiguous_password_error = None
         for index, p in enumerate(candidates, 1):
             if self.cancel_event.is_set():
                 raise AppError(ErrorCode.CANCELLED)
@@ -3852,9 +3890,10 @@ class ExtractionTask:
             except AppError as exc:
                 if zip_offset is not None and exc.code == ErrorCode.EXTRACT_NO_OUTPUT:
                     raise
-                if exc.code not in (ErrorCode.PASSWORD_WRONG, ErrorCode.PASSWORD_ENCRYPTED,
-                                    ErrorCode.EXTRACT_NO_OUTPUT):
+                if exc.code not in (*_PASSWORD_ERRORS, ErrorCode.EXTRACT_NO_OUTPUT):
                     raise
+                if exc.code == ErrorCode.PASSWORD_OR_CORRUPT:
+                    ambiguous_password_error = exc
                 last_password_error = exc
                 self._update_file_progress(progress_start, '', '')
                 continue
@@ -3864,6 +3903,8 @@ class ExtractionTask:
                 self.passwords.record_success(p)
                 self._log('  密码正确（已记入本层记忆）。')
             return files
+        if ambiguous_password_error:
+            raise ambiguous_password_error
         if last_password_error and last_password_error.code == ErrorCode.PASSWORD_ENCRYPTED:
             raise last_password_error
         raise AppError(ErrorCode.PASSWORD_WRONG, f'第{step}层所有密码均不正确')

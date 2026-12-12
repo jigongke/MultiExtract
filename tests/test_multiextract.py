@@ -405,30 +405,49 @@ class EngineTests(WorkspaceTest):
         self.assertIn('archive error', str(error.exception))
         log.assert_not_called()
 
-    def test_bandizip_invalid_password_is_classified_by_diagnostic(self):
-        for code, line, expected in (
-            (14, b'ERROR: Invalid password', mx.ErrorCode.PASSWORD_WRONG),
-            (2, b'Error - sample.mp4 (0xa0000021: Invalid Password) ', mx.ErrorCode.PASSWORD_WRONG),
-            (2, b'Error - sample.mp4 (Invalid archive)', mx.ErrorCode.EXTRACT_FAILED),
-        ):
-            with self.subTest(code=code, line=line):
-                stdout = io.BytesIO(b'bz console\r\nExtracting archive: sample.zip\r\n' + line + b'\r\n')
+    def test_console_password_diagnostics_and_engine_specific_exit_codes(self):
+        wrong = mx.ErrorCode.PASSWORD_WRONG
+        required = mx.ErrorCode.PASSWORD_ENCRYPTED
+        ambiguous = mx.ErrorCode.PASSWORD_OR_CORRUPT
+        failed = mx.ErrorCode.EXTRACT_FAILED
+        cases = (
+            ('bandizip', 14, b'', wrong),
+            ('bandizip', 15, b'', required),
+            ('bandizip', 2, b'ERROR: Invalid password', wrong),
+            ('bandizip', 2, b'ERROR: Password required', required),
+            ('bandizip', 2, b'Error - sample.mp4 (0xA0000021: Invalid Password) ', wrong),
+            ('bandizip', 2, b'Error - sample.mp4 (0xa0000020: Password is needed)', required),
+            ('bandizip', 2, b'Error - sample.mp4 (0xa0000060: The password is invalid or the file is broken)', ambiguous),
+            ('bandizip', 2, b'Error - sample.mp4 (0xa0000018: CRC error)', failed),
+            ('bandizip', 2, b'Wrong password\r\nError - Wrong password (0xa0000018: CRC error)', failed),
+            ('bandizip', 2, b'Error - sample.mp4 (Access denied)', failed),
+            ('7zip', 2, b'ERROR: Wrong password : sample.mp4', wrong),
+            ('7zip', 2, b'ERROR: Data Error in encrypted file. Wrong password? : sample.mp4', ambiguous),
+            ('7zip', 2, b'ERROR: CRC Failed in encrypted file. Wrong password? : sample.mp4', ambiguous),
+            ('7zip', 2, b'Headers Error in encrypted archive. Wrong password?', ambiguous),
+            ('7zip', 2, b'Cannot open encrypted archive. Wrong password?', ambiguous),
+            ('7zip', 2, b'Error: sample.7z: Can not open encrypted archive. Wrong password?', ambiguous),
+            ('7zip', 2, b'ERROR: Data error : Wrong password? : sample.mp4', ambiguous),
+            ('7zip', 2, b'ERROR: CRC Failed : Wrong password.txt', failed),
+            ('7zip', 2, b'ERROR: Unexpected end of data : sample.mp4', failed),
+            ('7zip', 2, b'Unexpected end of archive\r\nERROR: Wrong password : sample.mp4', failed),
+            ('7zip', 14, b'', failed),
+            ('unrar', 11, b'', wrong),
+            ('unrar', 3, b'Checksum error in sample.txt', failed),
+        )
+        for key, code, line, expected in cases:
+            with self.subTest(engine=key, code=code, line=line):
+                stdout = io.BytesIO(b'Archive: sample.zip\r\n' + line + b'\r\n')
                 proc = Mock(stdout=stdout)
                 proc.wait.return_value = proc.poll.return_value = code
                 with patch.object(mx.subprocess, 'Popen', return_value=proc), self.assertRaises(mx.AppError) as error:
-                    self.engine._run_console_engine('bandizip', 'bz.exe', ['bz.exe'], self.archive, self.output,
-                                                    None, 1)
+                    self.engine._run_console_engine(key, 'engine.exe', ['engine'], self.archive, self.output, None, 1)
                 self.assertEqual(error.exception.code, expected)
 
-    def test_bandizip_distinguishes_required_password(self):
-        for line in (b'ERROR: Password required', b'Error - test.bin (0xa0000020: Password is needed)'):
-            with self.subTest(line=line):
-                proc = Mock(stdout=io.BytesIO(b'bz console tool\r\n' + line + b'\r\n'))
-                proc.wait.return_value = proc.poll.return_value = 14
-                with patch.object(mx.subprocess, 'Popen', return_value=proc), self.assertRaises(mx.AppError) as error:
-                    self.engine._run_console_engine('bandizip', 'bz.exe', ['bz.exe'], self.archive, self.output,
-                                                    None, 1)
-                self.assertEqual(error.exception.code, mx.ErrorCode.PASSWORD_ENCRYPTED)
+    def test_bandizip_reports_missing_password_with_explicit_empty_argument(self):
+        with patch.object(self.engine, '_run_console_engine') as run:
+            self.engine._run_bandizip('bz.exe', self.archive, str(self.output), None, None, 1, None)
+        self.assertIn('-p:', run.call_args.args[2])
 
     def test_direct_zip_requires_the_offset_from_the_central_directory(self):
         for reported in ('Offset = 17', None, 'Offset = 42'):
@@ -650,6 +669,24 @@ class PasswordAndHistoryTests(WorkspaceTest):
         self.assertTrue(history.clear())
         self.assertEqual(history.ordered(), [])
         self.assertEqual(TaskHistory(db_path).ordered(), [])
+
+    def test_archive_password_retry_preserves_ambiguous_error_if_candidates_are_exhausted(self):
+        app = self.extraction()
+        app.cancel_event = threading.Event()
+        app.ratio_hint = 3.
+        app._update_file_progress = Mock()
+        app.passwords.candidates_for.return_value = ['typed', 'saved']
+        source = self.file('sample.7z')
+        app.engine.extract.side_effect = [
+            mx.AppError(mx.ErrorCode.PASSWORD_OR_CORRUPT, 'encrypted data error'),
+            mx.AppError(mx.ErrorCode.PASSWORD_WRONG),
+        ]
+        with self.assertRaises(mx.AppError) as error:
+            app._try_passwords(source, self.directory, 'typed', '7z', 1)
+        self.assertEqual(error.exception.code, mx.ErrorCode.PASSWORD_OR_CORRUPT)
+        self.assertIn('encrypted data error', str(error.exception))
+        self.assertEqual([call.kwargs['password'] for call in app.engine.extract.call_args_list], ['typed', 'saved'])
+        app.passwords.record_success.assert_not_called()
 
     def test_encrypted_containers_try_typed_then_history_and_record_used_password(self):
         for fmt, failure in (('enc', 'password_wrong'), ('pea', 'failed')):
