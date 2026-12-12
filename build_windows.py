@@ -16,7 +16,7 @@ from PyInstaller.utils.win32 import versioninfo
 
 ROOT = Path(__file__).resolve().parent
 NAME = '破壳解压'
-VERSION = '3.6.6'
+VERSION = '3.6.7'
 PRODUCT = f'{NAME}v{VERSION}'
 BOUNCY_CASTLE_VERSION = '2.7.0'
 BOUNCY_CASTLE_SHA256 = 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241'

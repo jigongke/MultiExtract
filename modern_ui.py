@@ -460,19 +460,23 @@ class Workspace:
         app.cancel_btn = action(commands, "■  取消解压", app._cancel, "WorkspaceCardDanger.TButton")
         app.cancel_btn.configure(state="disabled")
         app.go_btn.pack(side="right")
+        app._pack_explorer_menu_checkbutton(card, pack_options={"anchor": "w", "pady": (5, 0)},
+                                           style="Workspace.TCheckbutton")
 
         self.options = ttk.Frame(card, style="WorkspaceRail.TFrame", padding=(0, 7, 0, 0))
         self.path_option("解压目录", app.outdir_var, app._browse_dir)
         self.path_option("最终输出", app.final_out_var, app._browse_final_out,
                          app._on_final_out_change, app._clear_final_out)
         action(self.options, "恢复自动检测", app._auto_engine, "WorkspaceCardAction.TButton").pack(anchor="w", pady=(2, 3))
-        ttk.Checkbutton(self.options, style="Workspace.TCheckbutton", text="只保留最终解压文件夹", variable=app.keep_final_var,
+        ttk.Checkbutton(self.options, style="Workspace.TCheckbutton", text="成功后删除中间层", variable=app.keep_final_var,
                         command=app._on_keep_final_change).pack(anchor="w")
         ttk.Checkbutton(self.options, style="Workspace.TCheckbutton", text="整理最终输出", variable=app.organize_var,
                         command=app._on_organize_change).pack(anchor="w")
         ttk.Checkbutton(self.options, style="Workspace.TCheckbutton", text="整理时删除顶层 JPG/JPEG",
                         variable=app.delete_final_jpg_var,
                         command=app._on_delete_final_jpg_change).pack(anchor="w")
+        app._make_group_final_output_checkbutton(self.options, style="Workspace.TCheckbutton").pack(anchor="w")
+        app._make_verify_final_checkbutton(self.options, style="Workspace.TCheckbutton").pack(anchor="w")
         app._make_auto_open_checkbutton(self.options, style="Workspace.TCheckbutton").pack(anchor="w")
 
     def select_layer_count(self, count):
@@ -633,25 +637,24 @@ class Workspace:
 
     def update_history(self):
         records = [(path, timestamp, self.history_marker(result))
-                   for path, timestamp, result in self.app.task_history.ordered(include_results=True)]
+                   for path, timestamp, result in self.app._task_rows()]
+        today = datetime.now().date()
         if records != self._history_paths:
             old_position = self.history.yview()[0]
             self.history.delete(*self.history.get_children())
-            today = datetime.now().date()
-            for index, (path, timestamp, marker) in enumerate(records):
-                stamp = datetime.fromtimestamp(timestamp / 1_000_000_000)
-                time_text = stamp.strftime("%H:%M" if stamp.date() == today else "%m-%d")
-                self.history.insert("", "end", iid=str(index), text=marker + Path(path).name,
-                                    values=(time_text,))
+            for index, (path, _, marker) in enumerate(records):
+                self.history.insert("", "end", iid=str(index), text=marker + Path(path).name)
             self._history_paths = records
             self.history.yview_moveto(old_position)
         for index, (path, timestamp, _) in enumerate(records):
             task = self.app.task_for(path)
-            if task:
+            if timestamp is None:
+                time_text = "待开始"
+            elif task:
                 time_text = self.app._task_marker(path, None).strip()
             else:
                 stamp = datetime.fromtimestamp(timestamp / 1_000_000_000)
-                time_text = stamp.strftime("%H:%M" if stamp.date() == datetime.now().date() else "%m-%d")
+                time_text = stamp.strftime("%H:%M" if stamp.date() == today else "%m-%d")
             row = str(index)
             if self.history.set(row, "time") != time_text:
                 self.history.set(row, "time", time_text)
@@ -679,7 +682,8 @@ class Workspace:
             return ""
         if result.get("cancelled"):
             return "◌ "
-        if result.get("error") or result["ok"] < result["total"] or not result["total"]:
+        if result.get("error") or not result["total"] or (
+                result["ok"] < result["total"] and not result.get("reached_end")):
             return "✕ "
         return "✓ "
 
@@ -687,7 +691,7 @@ class Workspace:
         row = self.history.identify_row(event.y)
         source = self._history_paths[int(row)][0] if row else None
         result = self.app.task_history.result(source)
-        output = result.get("open_dir") if result else None
+        output = self.app._result_output(result)
         parent = os.path.dirname(source) if source else None
         menu = self.history_menu
         menu.delete(0, "end")
@@ -695,10 +699,12 @@ class Workspace:
             menu.add_command(label=caption, state="normal" if path and os.path.isdir(path) else "disabled",
                              command=lambda p=path: self.open_folder(p))
         menu.add_separator()
-        menu.add_command(label="移除此记录", state="normal" if self.can_remove_history(source) else "disabled",
-                         command=lambda: self.remove_history(source))
+        pending = self.app._is_draft_source(source)
+        menu.add_command(label="取消选择" if pending else "移除此记录",
+                         state="normal" if self.can_remove_history(source) else "disabled",
+                         command=lambda: self.remove_task_row(source))
         menu.add_command(label="清空历史记录",
-                         state="normal" if self._history_paths and not self.app.busy else "disabled",
+                         state="normal" if self.app.task_history.ordered() and not self.app.busy else "disabled",
                          command=self.clear_history)
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -712,15 +718,21 @@ class Workspace:
     def delete_selected_history(self, _event):
         selected = self.history.selection()
         if selected:
-            self.remove_history(self._history_paths[int(selected[0])][0])
+            self.remove_task_row(self._history_paths[int(selected[0])][0])
         return "break"
+
+    def remove_task_row(self, source):
+        if self.app._is_draft_source(source):
+            self.app._remove_draft_source(source)
+        else:
+            self.remove_history(source)
 
     def remove_history(self, source):
         if self.can_remove_history(source):
             self.refresh_after_history_change(self.app.task_history.remove(source))
 
     def clear_history(self):
-        if self.app.busy or not self._history_paths:
+        if self.app.busy or not self.app.task_history.ordered():
             return
         if messagebox.askyesno("清空历史记录", "确定清空所有任务历史记录？", parent=self.app.root):
             if not self.app.busy:
@@ -735,22 +747,22 @@ class Workspace:
             messagebox.showerror("任务历史", "无法更新任务历史记录。", parent=self.app.root)
 
     def update_result(self):
-        result = self.app.task_history.result(self.app.file_var.get())
-        path = result.get("open_dir") if result else None
-        if path and os.path.isdir(path):
+        path = self.app._selected_output()
+        if path:
             if not self.result_button.winfo_manager():
                 self.result_button.pack(side="right", padx=(8, 0), after=self.source_picker)
         else:
             self.result_button.pack_forget()
 
     def open_result(self):
-        result = self.app.task_history.result(self.app.file_var.get())
-        if result and result.get("open_dir") and os.path.isdir(result["open_dir"]):
-            self.open_folder(result["open_dir"])
+        path = self.app._selected_output()
+        if path:
+            self.open_folder(path)
 
     def update_actions(self):
         app = self.app
-        if app.task_for(app.file_var.get()):
+        source = app.file_var.get()
+        if app.task_for(source) or app._is_draft_source(source):
             if not app.cancel_btn.winfo_manager():
                 app.cancel_btn.pack(side="right", padx=(0, 5), after=app.go_btn)
         else:

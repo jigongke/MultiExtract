@@ -72,8 +72,30 @@ class ArchiveDetectionTests(WorkspaceTest):
             'a.part2.rar', 'a.zip.002', 'a.r00', 'a.z01', 'a.c00')]
         self.assertIsNone(app._find_next_layer(continuations))
         for name in ('a.zip.001', 'a.7z.001', 'a.part1.rar', 'a.rar'):
-            archive = self.file(name)
+            archive = self.file(name, b'Rar!\x1a\x07\x00' if name == 'a.rar' else b'test')
             self.assertEqual(app._find_next_layer([*continuations, archive]), archive)
+
+    def test_finished_documents_and_program_resources_are_not_next_layers(self):
+        app = self.extraction()
+        finished = []
+        for name in ('guide.DOCX', '表格.xlsx', '演示.pptx', 'help.epub'):
+            doc = self.directory / name
+            with zipfile.ZipFile(doc, 'w') as package:
+                package.writestr('[Content_Types].xml', '<Types/>')
+            self.assertEqual(mx.sniff_header(doc), 'zip')
+            finished.append(doc)
+        binary = self.file('game.exe', b'MZ' + bytes(1024 * 1024))
+        with zipfile.ZipFile(binary, 'a') as package:
+            package.writestr('resource.txt', 'resource')
+        finished.append(binary)
+        finished.append(self.file('wrong-extension.zip', b'not a zip'))
+        self.assertIsNone(app._find_next_layer(finished))
+        actual = self.directory / 'real.zip'
+        with zipfile.ZipFile(actual, 'w') as package:
+            package.writestr('content.txt', 'next layer')
+        self.assertEqual(app._find_next_layer([*finished, actual]), actual)
+        prefixed = self.file('prefixed.zip', b'carrier prefix' + actual.read_bytes())
+        self.assertEqual(app._find_next_layer([*finished, prefixed]), prefixed)
 
     def test_first_volume_reaches_engine_at_original_path(self):
         app = self.extraction()
@@ -133,6 +155,9 @@ class ArchiveDetectionTests(WorkspaceTest):
         header = b'PK\x03\x04\x14\x00'
         source = self.file('stream.bin', bytes(1024 * 1024) + b''.join(
             header + bytes([marker]) for marker in range(4)))
+        self.assertIsNone(app._find_next_layer([source]))
+        with zipfile.ZipFile(source, 'a') as archive:
+            archive.writestr('content.txt', 'verified carrier')
         self.assertEqual(app._find_next_layer([source]), source)
         cuts = []
 
@@ -832,7 +857,223 @@ class FinalOutputTests(WorkspaceTest):
         self.assertFalse((self.src / 'child').exists())
 
 
+    def test_explicit_final_output_moves_top_level_folder_directly_even_on_same_root(self):
+        target = self.directory / 'hhh'
+        target.mkdir()
+        outdir = target / 'session'
+        outdir.mkdir()
+        intermediate = outdir / 'layer-1'
+        intermediate.mkdir()
+        archive = intermediate / 'inner.zip'
+        archive.write_bytes(b'PK\x03\x04')
+        final = outdir / 'layer-2'
+        folder = final / 'FS-DS'
+        folder.mkdir(parents=True)
+        file = folder / 'video.mp4'
+        file.write_bytes(b'payload')
+        host = self.extraction(self.file('source.zip'))
+        host.keep_final = True
+        host.verify_final = True
+        host.layers = 2
+        host.outdir = host.final_outdir = str(target)
+
+        with (patch.object(host, '_create_output', return_value=str(outdir)) as create,
+              patch.object(host, '_run_one_step', side_effect=[([str(archive)], str(intermediate)),
+                                                              ([str(file)], str(final))])):
+            host._work()
+
+        create.assert_called_once_with(str(target))
+        self.assertEqual(host.result['open_dir'], str(target / 'FS-DS'))
+        self.assertEqual(host.result['verified_files'], 1)
+        self.assertEqual((target / 'FS-DS' / 'video.mp4').read_bytes(), b'payload')
+        self.assertFalse(outdir.exists())
+
+    def test_optional_task_folder_keeps_the_original_final_output_layout(self):
+        source = self.file('source.zip')
+        target = self.directory / 'hhh'
+        subfolder = self.src / 'FS-DS'
+        subfolder.mkdir()
+        data = subfolder / 'payload.bin'
+        data.write_bytes(b'payload')
+        task = self.extraction(source)
+        self.assertFalse(task.group_final_output)
+        task.group_final_output = True
+        task.verify_final = True
+        task.final_outdir = str(target)
+        with (patch.object(task, '_create_output', side_effect=[str(self.directory / 'session'),
+                                                               str(target / 'source_解压_123')]),
+              patch.object(task, '_run_one_step', return_value=([str(data)], str(self.src)))):
+            task._work()
+        result = Path(task.result['open_dir'])
+        self.assertEqual(result, target / 'source_解压_123')
+        self.assertEqual((result / 'FS-DS' / 'payload.bin').read_bytes(), b'payload')
+        self.assertEqual(task.result['verified_files'], 1)
+
+    def test_unavailable_final_output_is_reported_and_extracted_files_are_kept(self):
+        source = self.file('sample.zip')
+        target = self.file('not-a-directory')
+        data = self.src / 'payload.bin'
+        data.write_bytes(b'extracted')
+        host = self.extraction(source)
+        host.final_outdir = str(target)
+        with (patch.object(host, '_create_output', return_value=str(self.directory)),
+              patch.object(host, '_run_one_step', return_value=([str(data)], str(self.src)))):
+            host._work()
+        self.assertEqual(host.result['error_code'], mx.ErrorCode.OUTPUT_MOVE_FAILED)
+        self.assertEqual(data.read_bytes(), b'extracted')
+        self.assertEqual(target.read_bytes(), b'test')
+
+    def test_final_verification_follows_renamed_folders_and_skips_removed_cover(self):
+        source = self.file('sample.zip')
+        task = self.extraction(source)
+        task.verify_final = True
+        task.delete_final_jpg = True
+        outdir = self.directory / 'sample_result'
+        outdir.mkdir()
+        self.src.rename(outdir / self.src.name)
+        layer = outdir / self.src.name
+        (outdir / 'media').mkdir()
+        (layer / 'media').mkdir()
+        video = layer / 'media' / 'file.bin'
+        video.write_bytes(b'payload')
+        cover = layer / 'cover.jpg'
+        cover.write_bytes(b'cover')
+        with (patch.object(task, '_create_output', return_value=str(outdir)),
+              patch.object(task, '_run_one_step', return_value=([str(video), str(cover)], str(layer)))):
+            task._work()
+        self.assertIsNone(task.result['error'])
+        self.assertEqual(task.result['verified_files'], 1)
+        self.assertEqual((outdir / 'media(1)' / 'file.bin').read_bytes(), b'payload')
+        self.assertFalse(cover.exists())
+
+    def test_final_verification_reports_a_modified_file_and_keeps_intermediate_layer(self):
+        source = self.file('sample.zip')
+        task = self.extraction(source)
+        task.verify_final = True
+        task.keep_final = True
+        task.layers = 2
+        middle = self.src / 'inner.zip'
+        middle.write_bytes(b'PK\x03\x04')
+        final = self.directory / 'final-layer'
+        final.mkdir()
+        target = final / 'payload.bin'
+        target.write_bytes(b'before')
+
+        def damage_during_organization(*args, **kwargs):
+            target.write_bytes(b'damage')
+            return str(final)
+
+        with (patch.object(task, '_create_output', return_value=str(self.directory)),
+              patch.object(task, '_run_one_step', side_effect=[([str(middle)], str(self.src)),
+                                                              ([str(target)], str(final))]),
+              patch.object(task, '_organize_final_output', side_effect=damage_during_organization)):
+            task._work()
+        self.assertEqual(task.result['error_code'], mx.ErrorCode.OUTPUT_VERIFY_FAILED)
+        self.assertNotIn('verified_files', task.result)
+        self.assertTrue(middle.is_file())
+        self.assertTrue(target.is_file())
+
+
 class InterfaceAndPackagingTests(WorkspaceTest):
+    @unittest.skipUnless(os.name == 'nt', 'Windows instance locking')
+    def test_second_launch_forwards_and_a_departed_owner_can_be_replaced(self):
+        from launch_inbox import LaunchInbox
+
+        source = str(self.file('测试包.zip'))
+        with LaunchInbox(self.directory) as primary, LaunchInbox(self.directory) as second:
+            self.assertTrue(primary.try_primary())
+            self.assertFalse(second.try_primary())
+            received = []
+            def take_request():
+                deadline = time.monotonic() + 2
+                while not received and time.monotonic() < deadline:
+                    received.extend(primary.receive())
+                    time.sleep(.01)
+
+            receiver = threading.Thread(target=take_request)
+            receiver.start()
+            try:
+                self.assertFalse(second.forward([source], True))
+            finally:
+                receiver.join(3)
+            self.assertEqual(received, [(True, [source])])
+            self.assertEqual(primary.receive(), [])
+
+        with LaunchInbox(self.directory) as departed, LaunchInbox(self.directory) as replacement:
+            self.assertTrue(departed.try_primary())
+            self.assertFalse(replacement.try_primary())
+            departed.lock.close()
+            self.assertTrue(replacement.forward([source], True))
+            self.assertEqual(replacement.receive(), [(True, [source])])
+
+    def test_forwarded_quick_launches_share_the_queue_and_preserve_selection(self):
+        app = self.workbench()
+        pending, active, forwarded = [str(self.file(f'{name}.zip'))
+                                      for name in ('pending', 'active', 'forwarded')]
+        app._select_paths([pending])
+        existing = self.extraction(active)
+        app._tasks[app._source_key(active)] = existing
+        inbox = Mock()
+        inbox.receive.return_value = [(True, [active, forwarded]), (True, [forwarded])]
+        with (patch.object(app, '_dispatch_tasks'), patch.object(app.root, 'deiconify') as restore,
+              patch.object(app.root, 'after') as after):
+            app._poll_launch_inbox(inbox)
+        restore.assert_called_once()
+        after.assert_called_once_with(150, app._poll_launch_inbox, inbox)
+        self.assertEqual(app._draft_sources, (pending,))
+        self.assertIs(app.task_for(active), existing)
+        self.assertIsNotNone(app.task_for(forwarded))
+        self.assertEqual(len(app._tasks), 2)
+
+    def test_explorer_launch_schedules_extraction_only_for_the_quick_command(self):
+        source = str(self.file('测试文件 with spaces.zip'))
+        cases = (([mx.QUICK_EXTRACT_FLAG, source], True, [source]),
+                 ([source], False, [source]),
+                 ([mx.QUICK_EXTRACT_FLAG, source + '.missing'], False, []))
+        for args, starts, selection in cases:
+            with (self.subTest(args=args), patch.object(mx.sys, 'argv', ['MultiExtract.exe', *args]),
+                  patch.object(mx, 'MainApp') as app):
+                self.assertEqual(mx.main(), 0)
+                app.assert_called_once_with(initial=selection)
+                if starts:
+                    app.return_value.root.after_idle.assert_called_once_with(app.return_value._start)
+                else:
+                    app.return_value.root.after_idle.assert_not_called()
+
+    def test_explorer_menu_defaults_on_and_main_page_remembers_opt_out(self):
+        def find_button(container):
+            for child in container.winfo_children():
+                if isinstance(child, ttk.Checkbutton) and child.cget('text') == 'Windows 右键快速解压':
+                    return child
+                button = find_button(child)
+                if button is not None:
+                    return button
+            return None
+
+        with (patch.object(mx, 'supports_explorer_menu', return_value=True),
+              patch.object(mx, 'set_explorer_menu') as register):
+            app = self.workbench()
+            self.assertTrue(app.explorer_menu_var.get())
+            app.root.update_idletasks()
+            register.assert_called_once_with(mx.sys.executable, True)
+
+            button = find_button(app.workspace.footer)
+            self.assertIsNotNone(button)
+            button.invoke()
+            register.assert_called_with(mx.sys.executable, False)
+            self.assertFalse(mx.Settings(app.settings.path).get('explorer_menu'))
+
+            register.reset_mock()
+            app._sync_explorer_menu()
+            register.assert_not_called()
+            app.toggle_layout_mode()
+            button = find_button(app.root)
+            self.assertIsNotNone(button)
+            self.assertFalse(app.explorer_menu_var.get())
+            button.invoke()
+            register.assert_called_once_with(mx.sys.executable, True)
+            self.assertTrue(mx.Settings(app.settings.path).get('explorer_menu'))
+
     def test_four_available_cpus_queue_jobs_one_at_a_time(self):
         app = mx.MainApp.__new__(mx.MainApp)
         app._closing = False
@@ -1280,6 +1521,63 @@ class InterfaceAndPackagingTests(WorkspaceTest):
             app._browse_source_dir()
         self.assertEqual(set(app._draft_sources), {str(p) for p in (first, second, disguised, volume)})
 
+    def test_pending_files_can_be_unselected_before_start_in_both_layouts(self):
+        app = self.workbench()
+        first, second, last = [str(self.file(f'{name}.zip')) for name in ('first', 'second', 'last')]
+        app._on_drop(SimpleNamespace(data=' '.join('{' + path + '}' for path in (first, second, last))))
+        workspace = app.workspace
+        tree = workspace.history
+        self.assertEqual([(tree.item(row, 'text'), tree.set(row, 'time')) for row in tree.get_children()],
+                         [('first.zip', '待开始'), ('second.zip', '待开始'), ('last.zip', '待开始')])
+        self.assertEqual(app.cancel_btn.cget('text'), '取消选择')
+        self.assertTrue(app.cancel_btn.winfo_manager())
+
+        with (patch.object(tree, 'identify_row', return_value='1'),
+              patch.object(workspace.history_menu, 'tk_popup')):
+            workspace.popup_history_menu(SimpleNamespace(y=0, x_root=10, y_root=20))
+            self.assertEqual(workspace.history_menu.entrycget(3, 'label'), '取消选择')
+            workspace.history_menu.invoke(3)
+        self.assertEqual(app._draft_sources, (first, last))
+        self.assertEqual(app.file_var.get(), first)
+        self.assertEqual(app.go_btn.cget('text'), '解压已选 2 个文件')
+
+        app.toggle_layout_mode()
+        self.assertEqual(app._compact_sources, [first, last])
+        app._compact_tasks.current(1)
+        app._select_compact_task(None)
+        app.cancel_btn.invoke()
+        self.assertEqual(app._draft_sources, (first,))
+        self.assertEqual(app.file_var.get(), first)
+        app.cancel_btn.invoke()
+        self.assertEqual(app._draft_sources, ())
+        self.assertEqual(app.file_var.get(), '')
+        self.assertEqual(str(app.go_btn.cget('state')), 'disabled')
+        self.assertEqual(app.task_history.ordered(), [])
+        self.assertTrue(all(Path(path).is_file() for path in (first, second, last)))
+
+        app._select_paths((first, second))
+        app._cancel()
+        self.assertEqual(app.file_var.get(), second)
+        with patch.object(app, '_dispatch_tasks'):
+            app.go_btn.invoke()
+        self.assertIsNone(app.task_for(first))
+        self.assertIsNotNone(app.task_for(second))
+        self.assertEqual(app.cancel_btn.cget('text'), '取消解压')
+
+    def test_unselecting_a_pending_rerun_preserves_its_previous_history(self):
+        app = self.workbench()
+        source = str(self.file('old.zip'))
+        app.task_history.begin(source)
+        app.task_history.finish(source, {'ok': 1, 'total': 1})
+        original = app.task_history.result(source)
+        app._select_paths([source])
+        self.assertEqual(len(app.workspace.history.get_children()), 1)
+        app.workspace.delete_selected_history(None)
+        self.assertEqual(app.file_var.get(), '')
+        self.assertEqual(app.task_history.result(source), original)
+        self.assertEqual(len(app.workspace.history.get_children()), 1)
+        self.assertTrue(Path(source).is_file())
+
     def test_parallel_tasks_can_move_first_result_and_cancel_second_independently(self):
         app = self.workbench()
         sources = []
@@ -1288,7 +1586,7 @@ class InterfaceAndPackagingTests(WorkspaceTest):
             folder.mkdir()
             archive = folder / 'same.zip'
             with zipfile.ZipFile(archive, 'w') as package:
-                package.writestr('result.txt', name)
+                package.writestr('FS-DS/result.txt', name)
             sources.append(str(archive))
         output = self.directory / 'output'
         app.outdir_var.set(str(output))
@@ -1309,7 +1607,7 @@ class InterfaceAndPackagingTests(WorkspaceTest):
                     raise AssertionError('worker was not released')
             with zipfile.ZipFile(source) as package:
                 package.extractall(directory)
-            return [str(Path(directory) / 'result.txt')]
+            return [str(Path(directory) / 'FS-DS' / 'result.txt')]
 
         with patch.object(mx.EngineManager, 'extract', extract):
             app._select_paths(sources[:3])
@@ -1363,6 +1661,11 @@ class InterfaceAndPackagingTests(WorkspaceTest):
             app._collect_finished_tasks()
         self.assertFalse(app.busy)
         results = [app.task_history.result(source) for source in sources]
+        remaining = [Path(results[index]['open_dir']) for index in (2, 3)]
+        self.assertEqual({path.name for path in remaining}, {'FS-DS', 'FS-DS(1)'})
+        self.assertTrue(all(path.parent == final_output for path in remaining))
+        for path, name in zip(remaining, ('third', 'appended')):
+            self.assertEqual((path / 'result.txt').read_text(), name)
         self.assertTrue(all('log_path' not in result for result in results))
         self.assertFalse((app.passwords.dir / 'logs').exists())
         app._load_file(sources[0], from_history=True)
@@ -1378,9 +1681,11 @@ class InterfaceAndPackagingTests(WorkspaceTest):
         for result, content in zip(results[2:], ('third', 'appended')):
             result_dir = Path(result['open_dir'])
             self.assertEqual(result_dir.parent, final_output)
-            self.assertNotEqual(result_dir, first_output)
             self.assertEqual((result_dir / 'result.txt').read_text(), content)
         self.assertNotEqual(results[2]['open_dir'], results[3]['open_dir'])
+        self.assertIsNone(app._selected_output())
+        reloaded = TaskHistory(app.task_history.path).result(sources[0])
+        self.assertIsNone(app._result_output(reloaded))
 
     def test_cancel_queued_task_on_close_without_starting_it(self):
         app = self.workbench()

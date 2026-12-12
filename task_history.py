@@ -101,7 +101,7 @@ class TaskHistory:
                 "open_dir": result.get("open_dir"), "cancelled": bool(result.get("cancelled")),
                 "error": bool(result.get("error")), "password_layer": result.get("password_layer"),
             }
-            for field in ("error_code", "log_path"):
+            for field in ("error_code", "log_path", "verified_files", "output_id", "reached_end"):
                 if result.get(field):
                     snapshot[field] = result[field]
             self._entries[key] = (source, timestamp, snapshot)
