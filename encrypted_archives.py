@@ -5,6 +5,7 @@ import os
 from queue import Empty, SimpleQueue
 import shutil
 import stat
+import struct
 import subprocess
 from threading import Thread
 import time
@@ -112,12 +113,30 @@ def _format_sse_progress(label, done, total, elapsed):
     return speed, (f'{speed} · ' if speed else '') + f'{label} {done / total:.0%}'
 
 
+def _check_sse_member_offset(archive, package, member):
+    # Some authenticated SSE payloads have damaged final EOCD bytes. Only
+    # rebase a single stored entry ending exactly at the central directory.
+    if not member.header_offset or member.is_dir() or member.compress_type != zipfile.ZIP_STORED:
+        return
+    with open(archive, 'rb') as stream:
+        header = stream.read(30)
+    if len(header) != 30 or header[:4] != b'PK\x03\x04':
+        return
+    flags, method, crc, packed, size, name_len, extra_len = struct.unpack_from('<HH4xIIIHH', header, 6)
+    if (flags in (0, 0x800) and flags == member.flag_bits and method == member.compress_type
+            and crc == member.CRC and packed == size == member.file_size == member.compress_size
+            and 30 + name_len + extra_len + packed == package.start_dir):
+        member.header_offset = 0
+
+
 def _extract_sse_zip(archive, output, stop_event, progress_cb=None):
     if progress_cb:
         progress_cb(88, '', '完整性已验证，正在提取文件…')
     try:
         with zipfile.ZipFile(archive) as package:
             members = package.infolist()
+            if len(members) == 1:
+                _check_sse_member_offset(archive, package, members[0])
             total = sum(member.file_size for member in members)
             done = 0
             started = last = time.monotonic()

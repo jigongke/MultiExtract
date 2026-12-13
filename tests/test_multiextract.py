@@ -580,6 +580,22 @@ class SseTests(WorkspaceTest):
         self.assertIn('v2，Blowfish-448（算法 0x06）', str(error.exception))
         java.assert_not_called()
 
+    def test_sse_bad_directory_offset_still_checks_crc(self):
+        payload = self.directory / 'payload.zip'
+        with zipfile.ZipFile(payload, 'w') as archive:
+            archive.writestr('data.mp4', b'content')
+        data = bytearray(payload.read_bytes())
+        data[-4:] = bytes.fromhex('1afedd48')
+        payload.write_bytes(data)
+        output = self.directory / 'result'
+        encrypted_archives._extract_sse_zip(payload, output, threading.Event())
+        self.assertEqual((output / 'data.mp4').read_bytes(), b'content')
+        data[data.index(b'content')] ^= 1
+        payload.write_bytes(data)
+        with self.assertRaises(DecryptionError) as error:
+            encrypted_archives._extract_sse_zip(payload, self.directory / 'bad', threading.Event())
+        self.assertIsInstance(error.exception.__cause__, zipfile.BadZipFile)
+
     def test_authenticated_zip_supports_windows_safe_paths_only(self):
         output = self.directory / 'result'
         output.mkdir()
