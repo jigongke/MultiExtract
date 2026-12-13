@@ -36,16 +36,29 @@ def _url(url):
     return parts
 
 
-def service_url(resource_dir):
-    text = os.environ.get('MULTIEXTRACT_SERVICE_URL')
+def _configured_url(resource_dir, variable, filename, fallback=''):
+    text = os.environ.get(variable)
     try:
         if text is None:
-            text = (Path(resource_dir) / 'service-url.txt').read_text(encoding='utf-8')
+            text = (Path(resource_dir) / filename).read_text(encoding='utf-8')
         text = text.strip().rstrip('/')
         parts = _url(text)
         return text if not parts.query else ''
+    except FileNotFoundError:
+        return fallback
     except (OSError, ValueError):
         return ''
+
+
+def service_url(resource_dir):
+    return _configured_url(resource_dir, 'MULTIEXTRACT_SERVICE_URL', 'service-url.txt')
+
+
+def feedback_service_url(resource_dir):
+    legacy_url = service_url(resource_dir)
+    if 'MULTIEXTRACT_SERVICE_URL' in os.environ and 'MULTIEXTRACT_FEEDBACK_URL' not in os.environ:
+        return legacy_url
+    return _configured_url(resource_dir, 'MULTIEXTRACT_FEEDBACK_URL', 'feedback-url.txt', legacy_url)
 
 
 def version_tuple(version):
@@ -77,7 +90,7 @@ class _NoRedirect(HTTPRedirectHandler):
 def _request(base_url, route, data=None):
     _url(base_url)
     body = None if data is None else json.dumps(data, ensure_ascii=False).encode('utf-8')
-    headers = {'Accept': 'application/json'}
+    headers = {'Accept': 'application/json', 'User-Agent': 'MultiExtract-Client/1.0'}
     if body is not None:
         headers['Content-Type'] = 'application/json; charset=utf-8'
     request = Request(base_url + route, data=body, headers=headers)

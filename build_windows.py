@@ -16,7 +16,7 @@ from PyInstaller.utils.win32 import versioninfo
 
 ROOT = Path(__file__).resolve().parent
 NAME = '破壳解压'
-VERSION = '3.6.7'
+VERSION = '3.6.8'
 PRODUCT = f'{NAME}v{VERSION}'
 BOUNCY_CASTLE_VERSION = '2.7.0'
 BOUNCY_CASTLE_SHA256 = 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241'
@@ -93,7 +93,9 @@ def main():
     parser = argparse.ArgumentParser(description='Build 破壳解压 for Windows')
     parser.add_argument('--onefile', action='store_true', help='包内附带运行库，生成独立 EXE')
     parser.add_argument('--service-url', default=os.environ.get('MULTIEXTRACT_SERVICE_URL', ''),
-                        help='反馈和更新服务的 HTTPS 地址')
+                        help='更新服务的 HTTPS 地址，未指定独立反馈地址时也用于反馈')
+    parser.add_argument('--feedback-url', default=os.environ.get('MULTIEXTRACT_FEEDBACK_URL', ''),
+                        help='反馈提交和工单查询的独立 HTTPS 地址')
     args = parser.parse_args()
     mode = '--onefile' if args.onefile else '--onedir'
     with tempfile.TemporaryDirectory(prefix='multiextract-build-') as temp:
@@ -104,10 +106,11 @@ def main():
         version_file = work / 'version.txt'
         write_version(version_file)
         service_data = []
-        if args.service_url:
-            service_config = work / 'service-url.txt'
-            service_config.write_text(args.service_url, encoding='utf-8')
-            service_data = ['--add-data', f'{service_config}{os.pathsep}.']
+        for filename, url in (('service-url.txt', args.service_url), ('feedback-url.txt', args.feedback_url)):
+            if url:
+                service_config = work / filename
+                service_config.write_text(url, encoding='utf-8')
+                service_data.extend(['--add-data', f'{service_config}{os.pathsep}.'])
         subprocess.run([
             sys.executable, '-m', 'PyInstaller', mode, '--windowed', '--noupx',
             '--name', PRODUCT, '--distpath', str(ROOT / 'dist'),

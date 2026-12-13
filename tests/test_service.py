@@ -1,19 +1,42 @@
 from contextlib import closing
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 from secrets import token_urlsafe
 import tempfile
 from threading import Thread
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener, urlopen
 from uuid import uuid4
 
-from service_client import MAX_FEEDBACK_LOG_BYTES, _NoRedirect, check_update, feedback_log_text, send_feedback
+from service_client import (MAX_FEEDBACK_LOG_BYTES, _NoRedirect, check_update, feedback_log_text,
+                            feedback_service_url, send_feedback, service_url)
 from service_server import Service
+import ticket_sync
+
+
+class ServiceUrlTests(unittest.TestCase):
+    def test_feedback_can_use_a_distinct_origin_with_legacy_and_environment_fallbacks(self):
+        update = 'https://updates.example.com'
+        feedback = 'https://feedback.example.com'
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, clear=True):
+            directory = Path(temp)
+            (directory / 'service-url.txt').write_text(update, encoding='utf-8')
+            self.assertEqual(feedback_service_url(directory), update)
+            (directory / 'feedback-url.txt').write_text(feedback, encoding='utf-8')
+            self.assertEqual(service_url(directory), update)
+            self.assertEqual(feedback_service_url(directory), feedback)
+            os.environ['MULTIEXTRACT_SERVICE_URL'] = 'http://127.0.0.1:8789'
+            self.assertEqual(feedback_service_url(directory), 'http://127.0.0.1:8789')
+            os.environ['MULTIEXTRACT_FEEDBACK_URL'] = 'http://127.0.0.1:8790'
+            self.assertEqual(feedback_service_url(directory), 'http://127.0.0.1:8790')
+            os.environ['MULTIEXTRACT_FEEDBACK_URL'] = 'http://feedback.example.com'
+            self.assertEqual(feedback_service_url(directory), '')
 
 
 class ServiceTests(unittest.TestCase):
@@ -52,6 +75,42 @@ class ServiceTests(unittest.TestCase):
             attachments = db.execute('SELECT feedback_id, content FROM feedback_logs').fetchall()
         self.assertEqual(rows, [(item['description'], item['error'])])
         self.assertEqual(attachments, [(item['id'], item['log'])])
+
+    def test_both_ticket_sites_get_the_same_number_attachments_and_staff_edits(self):
+        token = 'ab' * 32
+        self.server.ticket_sync_verifier = sha256(token.encode()).hexdigest()
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / 'ticket-primary.json').write_text(json.dumps({'url': self.url, 'token': token}),
+                                                       encoding='utf-8')
+        secondary = self.enterContext(Service(('127.0.0.1', 0), directory))
+        thread = Thread(target=secondary.serve_forever, kwargs={'poll_interval': .01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(secondary.shutdown)
+        secondary_url = f'http://127.0.0.1:{secondary.server_port}'
+
+        first = {'id': str(uuid4()), 'version': '3.6.8', 'description': 'primary', 'error': None}
+        second = dict(first, id=str(uuid4()), description='secondary', log='private attachment')
+        first_code = send_feedback(self.url, first)
+        second_code = send_feedback(secondary_url, second)
+        self.assertEqual(send_feedback(self.url, second), second_code)
+        self.assertEqual(secondary.tickets.lookup(first_code)['description'], 'primary')
+        self.assertEqual(self.server.tickets.lookup(second_code)['description'], 'secondary')
+        self.assertEqual(secondary.tickets.get_log(second['id']), 'private attachment')
+        self.assertFalse((directory / 'feedback.sqlite3').exists())
+
+        number = self.server.tickets.lookup(second_code)['number']
+        self.assertTrue(secondary.tickets.update(number, 'in_progress', 'from secondary', '', '', False))
+        self.assertEqual(self.server.tickets.get(number)['reply'], 'from secondary')
+        self.assertTrue(self.server.tickets.update(number, 'closed', 'from primary', '', '', False))
+        self.assertEqual(secondary.tickets.get(number)['reply'], 'from primary')
+        with self.assertRaises(ValueError):
+            secondary.tickets.update(number, 'invalid', '', '', '', False)
+        request = Request(self.url + ticket_sync.PATH, data=b'{}',
+                          headers={'Content-Type': 'application/json'})
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(request, timeout=3)
+        self.assertEqual(denied.exception.code, 404)
 
     def test_feedback_log_limits_utf8_size_and_retains_the_end(self):
         log = feedback_log_text('×日志\n' * 30000 + 'ERR_EXTRACT_FAILED')

@@ -1119,7 +1119,11 @@ class InterfaceAndPackagingTests(WorkspaceTest):
 
     def test_feedback_checks_only_the_selected_task_log_by_default_and_allows_opt_out(self):
         app = self.workbench()
-        app.service.url = 'http://127.0.0.1:9'
+        app.service.url = 'http://127.0.0.1:8'
+        app.service.feedback_url = 'http://127.0.0.1:9'
+        with patch('service_ui.webbrowser.open', return_value=True) as open_url:
+            app.service.open_tickets()
+        open_url.assert_called_once_with('http://127.0.0.1:9/tickets')
         source = str(self.file('chosen.7z'))
         other = str(self.file('other.7z'))
         app.file_var.set(source)
@@ -1129,9 +1133,10 @@ class InterfaceAndPackagingTests(WorkspaceTest):
         form = app.service.feedback
         self.assertTrue(form.include_log.get())
         form.text.insert('1.0', 'feedback test')
-        with patch('service_ui.Thread'):
+        with patch('service_ui.Thread') as worker:
             form.send_button.invoke()
             self.assertEqual(form.payload['log'], 'chosen task\nthe error')
+            self.assertEqual(worker.call_args.kwargs['args'][3], 'http://127.0.0.1:9')
             original_id = form.payload['id']
             form.finish(None, 'forced test failure')
             form.log_option.invoke()

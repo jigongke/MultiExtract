@@ -79,7 +79,7 @@ python3 service_server.py --data-dir /var/lib/multiextract publish 3.5.18 \
   https://github.com/jigongke/MultiExtract/releases/tag/v3.5.18 --notes '版本说明'
 ```
 
-构建时用 `python build_windows.py --onefile --service-url https://hk1.jegongke.top:9443` 写入服务地址。本机测试可通过环境变量 `MULTIEXTRACT_SERVICE_URL` 指向回环服务。
+正式版用 `python build_windows.py --onefile --service-url https://hk1.jegongke.top:9443 --feedback-url https://multiextract-sg-stage.go.altare.global`。前一个地址用于更新，后一个地址用于提交和查询工单。本机测试可通过环境变量 `MULTIEXTRACT_SERVICE_URL` 指向回环服务，也可用 `MULTIEXTRACT_FEEDBACK_URL` 单独覆盖工单地址。
 
 ## 打包与测试
 

@@ -15,6 +15,7 @@ from uuid import UUID
 
 from service_client import MAX_FEEDBACK_LOG_BYTES, validate_release, version_tuple
 from ticket_store import TicketStore
+import ticket_sync
 from ticket_web import TicketWeb
 
 
@@ -43,18 +44,22 @@ def _feedback(data):
 
 class Service(ThreadingHTTPServer):
     def __init__(self, address, data_dir, tls=None):
-        super().__init__(address, Handler)
         self.data_dir = data_dir
         self.tls = tls
         self.slots = BoundedSemaphore(32)
-        with closing(self.connect()) as db, db:
-            db.execute('''CREATE TABLE IF NOT EXISTS feedback (
-                id TEXT PRIMARY KEY, received TEXT NOT NULL, version TEXT NOT NULL,
-                description TEXT NOT NULL, error TEXT
-            )''')
-        self.tickets = TicketStore(self.connect)
-        self.tickets.migrate()
+        self.tickets = ticket_sync.primary_store(data_dir)
+        self.ticket_sync_verifier = None
+        if self.tickets is None:
+            with closing(self.connect()) as db, db:
+                db.execute('''CREATE TABLE IF NOT EXISTS feedback (
+                    id TEXT PRIMARY KEY, received TEXT NOT NULL, version TEXT NOT NULL,
+                    description TEXT NOT NULL, error TEXT
+                )''')
+            self.tickets = TicketStore(self.connect)
+            self.tickets.migrate()
+            self.ticket_sync_verifier = ticket_sync.primary_verifier(data_dir)
         self.ticket_web = TicketWeb(self.tickets, data_dir)
+        super().__init__(address, Handler)
 
     def connect(self):
         return sqlite3.connect(self.data_dir / 'feedback.sqlite3', timeout=5)
@@ -181,6 +186,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path == ticket_sync.PATH:
+            self._ticket_store()
+            return
         if self.server.ticket_web.post(self, path):
             return
         if path != '/api/v1/feedback':
@@ -207,6 +215,27 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(409, {'error': 'report id already used'})
             return
         self._respond(201, {'id': report_id, 'ticket': ticket})
+
+    def _ticket_store(self):
+        if not ticket_sync.authorized(self.headers.get('Authorization', ''), self.server.ticket_sync_verifier):
+            self._respond(404, {'error': 'not found'})
+            return
+        if self.headers.get_content_type() != 'application/json' or self.headers.get('Transfer-Encoding'):
+            self._respond(415, {'error': 'expected JSON'})
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 1 <= length <= ticket_sync.MAX_REQUEST:
+                self._respond(413, {'error': 'invalid body size'})
+                return
+            data = json.loads(self.rfile.read(length))
+            result = ticket_sync.dispatch(self.server.tickets, data)
+        except (ValueError, TypeError):
+            self._respond(422, {'error': 'invalid ticket store request'})
+        except (sqlite3.Error, TimeoutError):
+            self._respond(503, {'error': 'ticket store unavailable'})
+        else:
+            self._respond(200, {'result': result})
 
 
 def main():

@@ -64,7 +64,7 @@ from tkinter import ttk, filedialog, messagebox
 from modern_ui import Workspace, apply_style, hex_to_rgb, luma, mix_hex, rgb_to_hex, shade_hex
 from explorer_menu import QUICK_EXTRACT_FLAG, set_explorer_menu, supports_explorer_menu
 from password_vault import PasswordKeeper
-from service_client import service_url
+from service_client import feedback_service_url, service_url
 from service_ui import ServiceControls
 from task_history import TaskHistory
 from window_chrome import apply_dwm_chrome
@@ -73,7 +73,7 @@ from encrypted_archives import DECRYPTION_LABELS, DecryptionError, decrypt_conta
 # ============================================================
 #  常量
 # ============================================================
-APP_VERSION = "3.6.7"
+APP_VERSION = "3.6.8"
 APP_TITLE = f"破壳解压 v{APP_VERSION}"
 LAYER_MAX = 5          # 连续解压最大层数（下拉可选）
 LAYER_CHOICES = tuple(str(i) for i in range(1, LAYER_MAX + 1))
@@ -4073,7 +4073,8 @@ class MainApp:
 
         resource_dir = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
         self.service = ServiceControls(self.root, APP_VERSION, service_url(resource_dir),
-                                       self._selected_error_code, self._selected_feedback_log)
+                                       self._selected_error_code, self._selected_feedback_log,
+                                       feedback_url=feedback_service_url(resource_dir))
         # 外观管理器（主题 / 字体 / 背景图）；必须在建控件前初始化
         self.appearance = Appearance(self.root, self.settings)
         self.set_window_icon(self.root)

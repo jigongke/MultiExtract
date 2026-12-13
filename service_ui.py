@@ -20,8 +20,9 @@ def _run_request(events, operation, request, *args):
 
 
 class ServiceControls:
-    def __init__(self, root, version, url, current_error, current_log):
+    def __init__(self, root, version, url, current_error, current_log, *, feedback_url=None):
         self.root, self.version, self.url = root, version, url
+        self.feedback_url = url if feedback_url is None else feedback_url
         self.current_error = current_error
         self.current_log = current_log
         self.events = Queue()
@@ -57,8 +58,8 @@ class ServiceControls:
             self.feedback = FeedbackForm(self)
 
     def open_tickets(self):
-        if self.url:
-            link = self.url + '/tickets'
+        if self.feedback_url:
+            link = self.feedback_url + '/tickets'
             try:
                 if webbrowser.open(link):
                     return
@@ -124,16 +125,16 @@ class FeedbackForm:
                                           state='normal' if self.task_log else 'disabled')
         self.log_option.pack(anchor='w')
         self.status = tk.StringVar(master=window, value='提交时会发送填写的内容及软件版本。'
-                                   if service.url else '此安装包尚未配置反馈服务器。')
+                                   if service.feedback_url else '此安装包尚未配置反馈服务器。')
         ttk.Label(frame, textvariable=self.status, wraplength=380).pack(anchor='w', pady=6)
         actions = ttk.Frame(frame)
         actions.pack(fill='x')
         self.send_button = ttk.Button(actions, text='提交反馈', command=self.send,
-                                      state='normal' if service.url else 'disabled')
+                                      state='normal' if service.feedback_url else 'disabled')
         self.send_button.pack(side='right')
         self.close_button = ttk.Button(actions, text='关闭', command=self.close)
         self.close_button.pack(side='right', padx=6)
-        if service.url:
+        if service.feedback_url:
             ttk.Button(actions, text='查询工单', command=service.open_tickets).pack(side='left')
         self.copy_button = ttk.Button(actions, text='复制编号', command=self.copy_number)
         window.protocol('WM_DELETE_WINDOW', self.close)
@@ -164,7 +165,7 @@ class FeedbackForm:
         for widget in (self.text, self.send_button, self.close_button, self.log_option):
             widget.configure(state='disabled')
         Thread(target=_run_request, args=(self.service.events, 'feedback', send_feedback,
-                                         self.service.url, self.payload), daemon=True).start()
+                                         self.service.feedback_url, self.payload), daemon=True).start()
 
     def finish(self, ticket_number, error):
         self.sending = False
