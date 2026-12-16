@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from multipack_core import FORMATS, Layer, normalize_output_stem
+from multipack_core import FORMATS, MODES, Layer, normalize_output_stem
 from password_vault import _dpapi
 
 
@@ -20,6 +20,7 @@ class PackState:
     sources: tuple[Path, ...]
     destination: Path | None
     draft_stem: str | None = None
+    mode: str = 'auto'
 
 
 def last_state_path():
@@ -43,6 +44,9 @@ def load_state(path):
     rows = document.get('layers')
     sources = document.get('sources')
     draft = document.get('draft_stem')
+    mode = document.get('mode', 'auto')
+    if not isinstance(mode, str) or mode not in MODES:
+        raise ValueError('Invalid compression mode')
     if (type(count) is not int or not 1 <= count <= len(DEFAULT_LAYERS)
             or not isinstance(rows, list) or len(rows) != len(DEFAULT_LAYERS)
             or not isinstance(sources, list) or not all(isinstance(source, str) for source in sources)
@@ -58,7 +62,7 @@ def load_state(path):
         layers.append(Layer(kind, password, _read_path(row.get('carrier'))))
     return PackState(count, tuple(layers), tuple(_read_path(source) for source in sources),
                      _read_path(document.get('destination')),
-                     normalize_output_stem(draft) if draft is not None else None)
+                     normalize_output_stem(draft) if draft is not None else None, mode)
 
 
 def _path_text(path):
@@ -76,7 +80,7 @@ def save_state(path, state):
     document = {'version': 1, 'count': state.count, 'layers': rows,
                 'sources': [_path_text(source) for source in state.sources],
                 'destination': _path_text(state.destination), 'remember_passwords': True,
-                'draft_stem': state.draft_stem}
+                'draft_stem': state.draft_stem, 'mode': state.mode}
     data = _dpapi(json.dumps(document).encode('utf-8'), protect=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as pending:

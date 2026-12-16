@@ -3,9 +3,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using Org.BouncyCastle.Crypto.Digests;
-using Org.BouncyCastle.Crypto.Engines;
-using Org.BouncyCastle.Crypto.Modes;
 using Org.BouncyCastle.Crypto.Parameters;
+using System.Runtime.InteropServices;
+
+[assembly:DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32)]
 
 internal static class SseEncrypt
 {
@@ -15,13 +16,13 @@ internal static class SseEncrypt
 
     public static int Main(string[] args)
     {
-        if (args.Length != 2) return 2;
+        if (args.Length != 2 && args.Length != 4) return 2;
         string password = Environment.GetEnvironmentVariable(PasswordVariable);
         Environment.SetEnvironmentVariable(PasswordVariable, null);
         if (String.IsNullOrEmpty(password)) return 2;
         try
         {
-            Encrypt(args[0], args[1], password);
+            Encrypt(args, password);
             return 0;
         }
         catch (IOException)
@@ -34,7 +35,7 @@ internal static class SseEncrypt
         }
     }
 
-    private static void Encrypt(string inputPath, string outputPath, string password)
+    private static void Encrypt(string[] args, string password)
     {
         var salt = new byte[32];
         var check = new byte[32];
@@ -64,57 +65,71 @@ internal static class SseEncrypt
         Array.Clear(initial, 0, initial.Length);
         Array.Clear(stretched, 0, stretched.Length);
 
-        var cipher = new SicBlockCipher(new AesEngine());
-        cipher.Init(true, new ParametersWithIV(new KeyParameter(key), nonce));
-        var mac = new Blake3Digest();
-        mac.Init(Blake3Parameters.Key(macKey));
+        IntPtr state = pack_init(key, nonce, macKey, Header, salt);
         Array.Clear(key, 0, key.Length);
         Array.Clear(macKey, 0, macKey.Length);
-        mac.BlockUpdate(nonce, 0, nonce.Length);
-        mac.BlockUpdate(Header, 0, Header.Length);
-        mac.BlockUpdate(salt, 0, salt.Length);
-
-        using (var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                                          65536, FileOptions.SequentialScan))
-        using (var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                                           65536, FileOptions.SequentialScan))
+        if (state == IntPtr.Zero) throw new IOException();
+        try
         {
-            output.Write(Header, 0, Header.Length);
-            output.Write(salt, 0, salt.Length);
-            WriteEncrypted(cipher, mac, output, check, check.Length);
-            var buffer = new byte[1024 * 1024];
-            var timer = Stopwatch.StartNew();
-            long last = 0;
-            while (input.Position < input.Length)
+            using (var output = new FileStream(args[1], FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                               65536, FileOptions.SequentialScan))
             {
-                int count = (int)Math.Min(buffer.Length, input.Length - input.Position);
-                for (int offset = 0; offset < count;)
+                output.Write(Header, 0, Header.Length);
+                output.Write(salt, 0, salt.Length);
+                WriteEncrypted(state, output, check, check.Length);
+                // The optional ZIP header and central directory surround an existing layer.
+                // Carry the partial block across file boundaries to keep one CTR stream.
+                var paths = args.Length == 2 ? new[] { args[0] } : new[] { args[2], args[0], args[3] };
+                long total = 0;
+                foreach (string path in paths) total += new FileInfo(path).Length;
+                var buffer = new byte[1024 * 1024];
+                int used = 0;
+                long done = 0, last = 0;
+                var timer = Stopwatch.StartNew();
+                foreach (string path in paths)
                 {
-                    int read = input.Read(buffer, offset, count - offset);
-                    if (read == 0) throw new EndOfStreamException();
-                    offset += read;
+                    using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                                                      65536, FileOptions.SequentialScan))
+                    {
+                        int n;
+                        while ((n = input.Read(buffer, used, buffer.Length - used)) > 0)
+                        {
+                            used += n;
+                            if (used < buffer.Length) continue;
+                            WriteEncrypted(state, output, buffer, used);
+                            done += used;
+                            used = 0;
+                            long elapsed = timer.ElapsedMilliseconds;
+                            if (elapsed - last >= 150)
+                            {
+                                Console.WriteLine("DATA {0} {1}", done, total);
+                                last = elapsed;
+                            }
+                        }
+                    }
                 }
-                WriteEncrypted(cipher, mac, output, buffer, count);
-                long elapsed = timer.ElapsedMilliseconds;
-                if (elapsed - last >= 250 || input.Position == input.Length)
-                {
-                    Console.WriteLine("DATA {0} {1}", input.Position, input.Length);
-                    last = elapsed;
-                }
+                if (done + used != total) throw new EndOfStreamException();
+                if (used != 0) WriteEncrypted(state, output, buffer, used);
+                var tag = new byte[32];
+                pack_finish(state, tag);
+                output.Write(tag, 0, tag.Length);
+                Console.WriteLine("DATA {0} {0}", total);
             }
-            var tag = new byte[32];
-            mac.DoFinal(tag, 0);
-            output.Write(tag, 0, tag.Length);
         }
+        finally { pack_free(state); }
     }
 
-    private static void WriteEncrypted(SicBlockCipher cipher, Blake3Digest mac, Stream output,
-                                       byte[] buffer, int size)
+    private static void WriteEncrypted(IntPtr state, Stream output, byte[] buffer, int size)
     {
-        int block = cipher.GetBlockSize();
-        for (int i = 0; i < size; i += block)
-            cipher.ProcessBlock(buffer, i, buffer, i);
-        mac.BlockUpdate(buffer, 0, size);
+        if (size <= 0 || size > buffer.Length || pack_encrypt(state, buffer, size) != 1)
+            throw new IOException();
         output.Write(buffer, 0, size);
     }
+
+    private const string Library = "MultiPackAes.dll";
+    [DllImport(Library)] private static extern IntPtr pack_init(byte[] key, byte[] nonce, byte[] auth,
+                                                                byte[] header, byte[] salt);
+    [DllImport(Library)] private static extern int pack_encrypt(IntPtr state, [In,Out] byte[] data, int count);
+    [DllImport(Library)] private static extern void pack_finish(IntPtr state, [Out] byte[] tag);
+    [DllImport(Library)] private static extern void pack_free(IntPtr state);
 }

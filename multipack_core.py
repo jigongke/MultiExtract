@@ -12,8 +12,11 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import zipfile
+import time
+import zlib
 
 
+MODES = {'auto': '智能', 'fast': '极速', 'standard': '标准'}
 FORMATS = {
     '7z': ('7z', '7z'),
     'zip': ('ZIP', 'zip'),
@@ -225,9 +228,11 @@ def _run(command, work, stop, progress, password=None, env=None):
             except BrokenPipeError:
                 pass
         while process.poll() is None:
-            if stop.wait(.1):
-                raise Cancelled('已取消打包。')
-            consume()
+            _cancel(stop)
+            try:
+                process.wait(timeout=.1)
+            except subprocess.TimeoutExpired:
+                consume()
         reader.join()
         consume()
         if process.returncode:
@@ -249,24 +254,116 @@ def _compress(engine, inputs, destination, layer, stop, progress, *, wrapping):
     _run(command, destination.parent, stop, progress, password=layer.password)
 
 
-def _wrap_mp4(video, archive, output, stop, progress):
-    progress(None, '正在把 ZIP 附到 MP4 视频…')
+def _store_first(sources, mode, stop):
+    """Probe large inputs at several positions. Keep compression for mixed folders."""
+    if mode == 'fast':
+        return True
+    if mode == 'standard':
+        return False
+    total = small = 0
+    samples = 0
+    block = 128 * 1024
+    for src in sources:
+        for path, _, folder in _entries(src, src.name, stop):
+            if folder:
+                continue
+            size = path.stat().st_size
+            if size < block:
+                small += size
+                continue
+            if samples >= 64:
+                return False
+            total += size
+            samples += 1
+            with path.open('rb') as f:
+                # Avoid mistaking a compressible media header for the body.
+                span = size - block
+                for offset in sorted({span // 10, span // 2, span * 9 // 10}):
+                    _cancel(stop)
+                    f.seek(offset)
+                    sample = f.read(block)
+                    if len(sample) != block or len(zlib.compress(sample, 1)) < block * .98:
+                        return False
+    return total >= 8 * 1024 * 1024 and small * 100 <= total
+
+
+def _wrap_mp4(video, archive, output, stop, progress, *, checksum=False):
+    progress(0, '正在写入视频层…')
     size = archive.stat().st_size
+    if size + 8 <= 0xffffffff:
+        box = struct.pack('>I4s', size + 8, b'free')
+    else:
+        box = struct.pack('>I4sQ', 1, b'free', size + 16)
+    total = size + Path(video).stat().st_size + len(box)
+    crc = 0 if checksum else None
+    buffer = memoryview(bytearray(4 * 1024 * 1024))
+    last = 0
     with output.open('xb') as dst:
-        with Path(video).open('rb') as src:
-            while chunk := src.read(1024 * 1024):
-                _cancel(stop)
-                dst.write(chunk)
-        # A free-space box keeps the carrier structure valid while preserving the ZIP tail.
-        if size + 8 <= 0xffffffff:
-            dst.write(struct.pack('>I4s', size + 8, b'free'))
-        else:
-            dst.write(struct.pack('>I4sQ', 1, b'free', size + 16))
-        with archive.open('rb') as src:
-            while chunk := src.read(1024 * 1024):
-                _cancel(stop)
-                dst.write(chunk)
+        for path in (Path(video), archive):
+            if path == archive:
+                dst.write(box)
+                if checksum:
+                    crc = zlib.crc32(box, crc)
+            with path.open('rb') as src:
+                while n := src.readinto(buffer):
+                    _cancel(stop)
+                    dst.write(buffer[:n])
+                    if checksum:
+                        crc = zlib.crc32(buffer[:n], crc)
+                    now = time.monotonic()
+                    if now - last >= .15:
+                        progress(dst.tell() * 100 / total, '正在写入视频层…')
+                        last = now
+        if dst.tell() != total:
+            raise PackError('打包期间视频大小发生变化。')
     archive.unlink()
+    return crc
+
+
+def _zip_parts(path, size, crc):
+    """Single STORED entry at offset zero. Explicit sizes keep Java ZIP readers compatible."""
+    info = zipfile.ZipInfo.from_file(path, strict_timestamps=False)
+    name = path.name.encode('utf-8')
+    year, month, day, hour, minute, second = info.date_time
+    date = ((year - 1980) << 9) | (month << 5) | day
+    clock = (hour << 11) | (minute << 5) | (second // 2)
+    large = size >= 0xffffffff
+    extra = struct.pack('<HHQQ', 1, 16, size, size) if large else b''
+    packed = 0xffffffff if large else size
+    version = 45 if large else 20
+    entry = struct.pack('<5H3I2H', version, 0x800, 0, clock, date, crc, packed, packed, len(name), len(extra))
+    header = b'PK\x03\x04' + entry + name + extra
+    central = (struct.pack('<4sH', b'PK\x01\x02', version) + entry +
+               struct.pack('<3H2I', 0, 0, 0, 0, 0) + name + extra)
+    offset = len(header) + size
+    end = b''
+    if offset >= 0xffffffff:
+        end = struct.pack('<4sQ2H2I4Q', b'PK\x06\x06', 44, 45, 45, 0, 0, 1, 1, len(central), offset)
+        end += struct.pack('<4sIQI', b'PK\x06\x07', 0, offset + len(central), 1)
+    end += struct.pack('<4s4H2IH', b'PK\x05\x06', 0, 0, 1, 1, len(central), min(offset, 0xffffffff), 0)
+    return header, central + end
+
+
+def _encrypt_previous(helper, path, destination, password, stop, progress, crc):
+    # Only use this path for a single private layer just produced by this job.
+    size = path.stat().st_size
+    if crc is None:
+        progress(0, '正在计算内层校验…')
+        crc = 0
+        with path.open('rb') as f:
+            while block := f.read(4 * 1024 * 1024):
+                _cancel(stop)
+                crc = zlib.crc32(block, crc)
+    header, end = _zip_parts(path, size, crc)
+    head_path = destination.parent / 'header.bin'
+    end_path = destination.parent / 'directory.bin'
+    head_path.write_bytes(header)
+    end_path.write_bytes(end)
+    env = dict(os.environ, _MULTIEXTRACT_SSE_PASSPHRASE=password)
+    _run([str(helper), str(path), str(destination), str(head_path), str(end_path)],
+         destination.parent, stop, progress, env=env)
+    if destination.stat().st_size != size + len(header) + len(end) + 104:
+        raise PackError('ENC 输出大小异常。')
 
 
 def _encrypt(helper, inputs, destination, password, stop, progress):
@@ -288,7 +385,9 @@ def _encrypt(helper, inputs, destination, password, stop, progress):
     plaintext.unlink()
 
 
-def create_package(sources, layers, destination, stop, report, *, engine=None, sse=None):
+def create_package(sources, layers, destination, stop, report, *, engine=None, sse=None, mode='auto'):
+    if mode not in MODES:
+        raise PackError('无效的压缩模式。')
     sources = [Path(p).absolute() for p in sources]
     destination = Path(destination).absolute()
     _validate(sources, layers, destination, stop)
@@ -304,6 +403,7 @@ def create_package(sources, layers, destination, stop, report, *, engine=None, s
     with TemporaryDirectory(prefix='.multipack-', dir=destination.parent) as directory:
         work = Path(directory)
         current = sources
+        crc = None
         stem = package_stem(destination)
         for index, layer in enumerate(layers, 1):
             _cancel(stop)
@@ -313,13 +413,24 @@ def create_package(sources, layers, destination, stop, report, *, engine=None, s
             report(index, len(layers), None, f'正在创建 {kind}…')
             progress = lambda pct, msg: report(index, len(layers), pct, msg)
             output = layer_dir / f'{stem}.{ext}'
+            previous_crc, crc = crc, None
             if layer.kind == 'enc':
-                _encrypt(sse, current, output, layer.password, stop, progress)
+                if index > 1:
+                    _encrypt_previous(sse, current[0], output, layer.password, stop, progress, previous_crc)
+                else:
+                    _encrypt(sse, current, output, layer.password, stop, progress)
             else:
                 archive = output.with_suffix('.zip') if layer.kind == 'mp4' else output
-                _compress(engine, current, archive, layer, stop, progress, wrapping=index > 1)
+                store = index > 1 or _store_first(current, mode, stop)
+                def compress_progress(pct, msg):
+                    if store:
+                        msg = '正在打包（仅存储）…'
+                    progress(pct * .7 if pct is not None and layer.kind == 'mp4' else pct, msg)
+                _compress(engine, current, archive, layer, stop, compress_progress, wrapping=store)
                 if layer.kind == 'mp4':
-                    _wrap_mp4(layer.carrier, archive, output, stop, progress)
+                    next_enc = index < len(layers) and layers[index].kind == 'enc'
+                    crc = _wrap_mp4(layer.carrier, archive, output, stop,
+                                    lambda pct, msg: progress(70 + pct * .3, msg), checksum=next_enc)
             if index > 1:
                 current[0].unlink()
             current = [output]

@@ -22,6 +22,11 @@ def prepare_encryptor(work):
                     '/main:SseEncrypt', f'/reference:{library}', f'/out:{helper}',
                     str(src / 'SseEncrypt.cs'), str(src / 'SseDecrypt.cs'), str(src / 'Shacal2CtrEngine.cs')],
                    check=True)
+    vendor = src / 'blake3'
+    units = sorted(vendor.glob('*.c')) + sorted(vendor.glob('*.S'))
+    subprocess.run([os.environ.get('MULTIPACK_CC', 'gcc'), '-shared', '-static', '-O3', '-s',
+                    str(src / 'PackAes.c'), *map(str, units), '-lbcrypt',
+                    '-o', str(native / 'MultiPackAes.dll')], check=True)
     return helper
 
 
@@ -47,6 +52,8 @@ def main():
         version_file = work / 'version.txt'
         write_version(version_file, name='套壳压缩', version=VERSION, internal_name='MultiPack')
         assets = [(helper, 'multipack-tools'),
+                  (helper.with_name('MultiPackAes.dll'), 'multipack-tools'),
+                  (ROOT / 'sse/native/blake3/BLAKE3-LICENSE.txt', 'multipack-tools'),
                   (helper.with_name('BouncyCastle.Cryptography.dll'), 'multipack-tools'),
                   (helper.with_name('BouncyCastle-LICENSE.md'), 'multipack-tools')]
         assets.extend((path, 'multipack-tools/7zip') for path in tools)

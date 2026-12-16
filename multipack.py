@@ -1,6 +1,7 @@
 """套壳压缩 Windows desktop application."""
 
 import os
+import time
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
@@ -8,13 +9,13 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from multipack_core import (
-    Cancelled, FORMATS, Layer, MP4_ENC_SUFFIX, PackError, create_package, normalize_output_stem,
+    Cancelled, FORMATS, MODES, Layer, MP4_ENC_SUFFIX, PackError, create_package, normalize_output_stem,
     package_destination, package_stem,
 )
 from multipack_state import DEFAULT_LAYERS, PackState, last_state_path, load_state, save_state
 
 
-VERSION = '0.2.4'
+VERSION = '0.3.0'
 TITLE = f'套壳压缩 · MultiPack v{VERSION}'
 LABELS = {label: kind for kind, (label, _) in FORMATS.items()}
 ARCHIVE_FILTER = [('MultiPack 存档', '*.multipack')]
@@ -104,6 +105,12 @@ class MultiPack:
         count.bind('<<ComboboxSelected>>', self.change_layers)
         self.controls.append((count, 'readonly'))
         ttk.Label(top, text='层，从内向外', style='Hint.TLabel').pack(side='left')
+        ttk.Label(top, text='压缩模式', style='Hint.TLabel').pack(side='left', padx=(18, 5))
+        self.mode = ttk.Combobox(top, state='readonly', values=tuple(MODES.values()), width=6)
+        self.mode.current(0)
+        self.mode.pack(side='left')
+        self.mode.bind('<<ComboboxSelected>>', self.mode_changed)
+        self.controls.append((self.mode, 'readonly'))
         ttk.Checkbutton(top, text='显示密码', variable=self.visible, style='Card.TCheckbutton',
                         command=self.toggle_passwords).pack(side='right')
         grid = ttk.Frame(layers, style='Card.TFrame')
@@ -157,13 +164,20 @@ class MultiPack:
         self.open_button.pack(side='right', padx=(0, 8))
         self.refresh_layers()
 
+    def mode_changed(self, _event):
+        self.status.set(('智能 · 难压缩的大文件仅存储', '极速 · 仅存储，文件可能更大',
+                         '标准 · 沿用原压缩级别')[self.mode.current()])
+        self.schedule_state_save()
+
     def configuration(self):
         layers = tuple(Layer(LABELS[fmt.get()], password.get(), self.carriers.get(index))
                        for index, (_, fmt, password, _, _) in enumerate(self.rows))
-        return PackState(int(self.count.get()), layers, self.sources, self.destination, self.draft_stem)
+        return PackState(int(self.count.get()), layers, self.sources, self.destination, self.draft_stem,
+                         tuple(MODES)[self.mode.current()])
 
     def apply_configuration(self, state):
         self.count.set(str(state.count))
+        self.mode.set(MODES[state.mode])
         self.sources = state.sources
         self.destination = state.destination
         self.draft_stem = state.draft_stem
@@ -393,12 +407,14 @@ class MultiPack:
         self.set_running(True)
         self.bar['value'] = 0
         self.status.set('正在检查输入…')
-        Thread(target=self.run, args=(self.sources, layers, self.destination, stop)).start()
+        mode = tuple(MODES)[self.mode.current()]
+        Thread(target=self.run, args=(self.sources, layers, self.destination, stop, mode)).start()
 
-    def run(self, inputs, layers, destination, stop):
+    def run(self, inputs, layers, destination, stop, mode):
+        start = time.monotonic()
         try:
             output = create_package(inputs, layers, destination, stop,
-                                    lambda *args: self.events.put(('progress', args)))
+                                    lambda *args: self.events.put(('progress', args)), mode=mode)
         except Cancelled as exc:
             self.events.put(('cancelled', str(exc)))
         except (OSError, ValueError, PackError) as exc:
@@ -406,7 +422,7 @@ class MultiPack:
         except Exception:
             self.events.put(('error', '打包发生异常，请检查输入文件和保存位置。'))
         else:
-            self.events.put(('done', output))
+            self.events.put(('done', (output, time.monotonic() - start)))
 
     def set_running(self, running):
         for control, active in self.controls:
@@ -432,9 +448,9 @@ class MultiPack:
                 return
             self.set_running(False)
             if event == 'done':
-                self.result = detail
+                self.result, elapsed = detail
                 self.open_button.configure(state='normal')
-                self.status.set('打包完成')
+                self.status.set(f'打包完成 · {elapsed:.2f} 秒')
                 self.bar['value'] = 100
             elif event == 'cancelled':
                 self.status.set('已取消')
