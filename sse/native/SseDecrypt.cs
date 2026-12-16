@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -95,7 +95,10 @@ internal static class SseDecrypt
         Array.Clear(stretched, 0, stretched.Length);
         int workers = Math.Min(4, Math.Max(1, Environment.ProcessorCount / 2));
         KeyParameter blowfishKey = (header[6] == 3 || header[6] == 6)
-            && input.Length >= ParallelBlowfishMinimumSize && workers > 1
+            && input.Length >= ParallelBlowfishMinimumSize
+#if !NATIVE_PREVIEW
+            && workers > 1
+#endif
             ? new KeyParameter(cipherKey) : null;
         var ciphers = new SicBlockCipher[engines.Length];
         int keyOffset = 0, nonceOffset = 0;
@@ -120,6 +123,9 @@ internal static class SseDecrypt
             if ((value < 'a' || value > 'z') && (value < '0' || value > '9')) return 3;
         }
 
+#if NATIVE_PREVIEW
+        var mac = new PayloadMac(macKey, legacyMac);
+#else
         IDigest mac;
         if (legacyMac)
             mac = new Blake2bDigest(macKey, TagSize, null, null);
@@ -129,6 +135,7 @@ internal static class SseDecrypt
             blake3.Init(Blake3Parameters.Key(macKey));
             mac = blake3;
         }
+#endif
         Array.Clear(macKey, 0, macKey.Length);
         foreach (byte[] part in new[] { nonce, header, salt, prefix })
             mac.BlockUpdate(part, 0, part.Length);
@@ -148,7 +155,21 @@ internal static class SseDecrypt
         var timer = Stopwatch.StartNew();
         long reportedAt = 0;
         bool verified = false;
-        var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+        Stream output = null;
+        bool mapped = false;
+#if NATIVE_PREVIEW
+        if (outputPath.StartsWith("ME-RAM-", StringComparison.Ordinal))
+        {
+            mapped = true;
+            try { output = FastSse.OpenBuffer(outputPath, archiveEnd - archiveStart); }
+            catch (IOException) { return 8; }
+            catch (UnauthorizedAccessException) { return 8; }
+            catch (OutOfMemoryException) { return 8; }
+            catch (ArgumentException) { return 8; }
+        }
+#endif
+        if (!mapped)
+            output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                                     65536, FileOptions.SequentialScan);
         try
         {
@@ -195,7 +216,7 @@ internal static class SseDecrypt
         }
         finally
         {
-            if (!verified) File.Delete(outputPath);
+            if (!verified && !mapped) File.Delete(outputPath);
         }
     }
 
@@ -234,7 +255,11 @@ internal static class SseDecrypt
         private const int BlockSize = 8;
         private const int RangeSize = 512 * 1024;
         private readonly byte[] nonce;
+#if NATIVE_PREVIEW
+        private readonly byte[] schedule;
+#else
         private readonly SicBlockCipher[] ciphers;
+#endif
         private readonly ParallelOptions options;
         private byte[] pendingBuffer;
         private Task pending;
@@ -243,17 +268,27 @@ internal static class SseDecrypt
         public ParallelBlowfishCtr(KeyParameter key, byte[] nonce, int workers)
         {
             this.nonce = nonce;
+#if NATIVE_PREVIEW
+            if (nonce.Length != BlockSize) throw new ArgumentException();
+            byte[] raw = key.GetKey();
+            schedule = new byte[FastSse.bf_size()];
+            FastSse.bf_init_key(schedule, raw, raw.Length);
+            Array.Clear(raw, 0, raw.Length);
+#else
             ciphers = new SicBlockCipher[workers];
+#endif
             options = new ParallelOptions { MaxDegreeOfParallelism = workers };
             pendingBuffer = new byte[BufferSize];
+#if !NATIVE_PREVIEW
             for (int i = 0; i < workers; i++)
             {
                 ciphers[i] = new SicBlockCipher(new BlowfishEngine());
                 ciphers[i].Init(false, new ParametersWithIV(key, nonce));
             }
+#endif
         }
 
-        public int BufferSize { get { return ciphers.Length * RangeSize; } }
+        public int BufferSize { get { return options.MaxDegreeOfParallelism * RangeSize; } }
 
         // Read and authenticate the next buffer while workers decrypt the current one.
         // The caller thread writes each completed buffer in input order.
@@ -274,6 +309,9 @@ internal static class SseDecrypt
         {
             if (pending == null) return;
             pending.GetAwaiter().GetResult();
+#if NATIVE_PREVIEW
+            Array.Clear(schedule, 0, schedule.Length);
+#endif
             output.Write(pendingBuffer, pendingSkip, pendingCount);
         }
 
@@ -290,6 +328,11 @@ internal static class SseDecrypt
         {
             int start = lane * RangeSize;
             int end = Math.Min(count, start + RangeSize);
+#if NATIVE_PREVIEW
+            if (start < 0 || end < start || end > data.Length || streamOffset % BlockSize != 0)
+                throw new ArgumentOutOfRangeException();
+            FastSse.bf_xor(schedule, nonce, data, start, end - start, streamOffset + start);
+#else
             long blocks = (streamOffset + start) / BlockSize;
             var counter = (byte[])nonce.Clone();
             for (int i = counter.Length - 1; i >= 0 && blocks != 0; i--)
@@ -302,6 +345,7 @@ internal static class SseDecrypt
             cipher.Init(false, new ParametersWithIV(null, counter));
             for (int offset = start; offset < end; offset += BlockSize)
                 cipher.ProcessBlock(data, offset, data, offset);
+#endif
         }
     }
 
