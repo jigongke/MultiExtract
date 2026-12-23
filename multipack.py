@@ -1,5 +1,6 @@
 """套壳压缩 Windows desktop application."""
 
+from dataclasses import replace
 import os
 import time
 from pathlib import Path
@@ -13,11 +14,17 @@ from multipack_core import (
     package_destination, package_stem,
 )
 from multipack_state import DEFAULT_LAYERS, PackState, last_state_path, load_state, save_state
+from multipack_upload import (
+    DEFAULT_REMOTES, TARGETS, UPLOAD_METHODS, UploadConfig, UploadError, detect_default_folders,
+    load_upload_config, normalize_remote_dir, parse_server_url, save_upload_config,
+    test_upload_connection, upload_config_path, upload_package, validate_upload_ready,
+)
 
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 TITLE = f'套壳压缩 · MultiPack v{VERSION}'
 LABELS = {label: kind for kind, (label, _) in FORMATS.items()}
+METHOD_LABELS = {label: key for key, label in UPLOAD_METHODS.items()}
 ARCHIVE_FILTER = [('MultiPack 存档', '*.multipack')]
 
 
@@ -28,6 +35,7 @@ class MultiPack:
         self.destination = None
         self.draft_stem = None
         self.stop = None
+        self.phase = None
         self.closing = False
         self.events = SimpleQueue()
         self.controls = []
@@ -35,6 +43,10 @@ class MultiPack:
         self.password_values = []
         self.carriers = {}
         self.state_file = last_state_path()
+        self.upload_file = upload_config_path()
+        self.upload_config = UploadConfig()
+        self.uploaded_targets = set()
+        self.last_upload_failed = False
         self.state_timer = None
         self.source_text = tk.StringVar(value='选择要打包的文件或文件夹')
         self.destination_text = tk.StringVar(value='选择最外层文件的保存位置')
@@ -42,12 +54,17 @@ class MultiPack:
         self.status = tk.StringVar(value='就绪')
         self.visible = tk.BooleanVar()
         self.count = tk.StringVar(value='4')
+        self.auto_upload = tk.BooleanVar(value=False)
+        self.upload_baidu = tk.BooleanVar(value=True)
+        self.upload_mobile = tk.BooleanVar(value=True)
+        self.upload_summary = tk.StringVar(value='')
         self.result = None
         root.title(TITLE)
-        root.geometry('820x620')
-        root.minsize(670, 550)
+        root.geometry('820x665')
+        root.minsize(680, 590)
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.build()
+        self.restore_upload_config()
         self.restore_last()
         for value in self.password_values:
             value.trace_add('write', self.schedule_state_save)
@@ -150,6 +167,29 @@ class MultiPack:
                   wraplength=290).pack(side='left', fill='x', expand=True)
         self.name_error = ttk.Label(output, style='Card.TLabel', foreground='#a22521', wraplength=540)
 
+        upload_row = ttk.Frame(output, style='Card.TFrame')
+        upload_row.pack(fill='x', pady=(8, 0))
+        self.auto_upload_box = ttk.Checkbutton(
+            upload_row, text='自动上传', variable=self.auto_upload,
+            style='Card.TCheckbutton', command=self.toggle_auto_upload,
+        )
+        self.auto_upload_box.pack(side='left')
+        self.baidu_box = ttk.Checkbutton(
+            upload_row, text='百度网盘', variable=self.upload_baidu,
+            style='Card.TCheckbutton', command=self.toggle_upload_targets,
+        )
+        self.baidu_box.pack(side='left', padx=(12, 4))
+        self.mobile_box = ttk.Checkbutton(
+            upload_row, text='移动云盘', variable=self.upload_mobile,
+            style='Card.TCheckbutton', command=self.toggle_upload_targets,
+        )
+        self.mobile_box.pack(side='left', padx=(4, 8))
+        self.controls.append((self.auto_upload_box, 'normal'))
+        ttk.Label(upload_row, textvariable=self.upload_summary, style='Hint.TLabel').pack(side='left')
+        self.add_button(upload_row, '上传设置', self.open_upload_settings).pack(side='right')
+        self.retry_button = ttk.Button(upload_row, text='重试上传', command=self.retry_upload, state='disabled')
+        self.retry_button.pack(side='right', padx=(0, 6))
+
         footer = ttk.Frame(outer, style='Shell.TFrame', padding=(0, 13, 0, 0))
         footer.pack(side='bottom', fill='x')
         self.bar = ttk.Progressbar(footer, maximum=100)
@@ -163,6 +203,327 @@ class MultiPack:
         self.open_button = ttk.Button(footer, text='打开输出文件夹', command=self.open_output, state='disabled')
         self.open_button.pack(side='right', padx=(0, 8))
         self.refresh_layers()
+        self.refresh_upload_summary()
+
+    def restore_upload_config(self):
+        try:
+            config = load_upload_config(self.upload_file)
+        except FileNotFoundError:
+            b_dir, m_dir = detect_default_folders()
+            self.upload_config = replace(self.upload_config, baidu_folder=b_dir, mobile_folder=m_dir)
+            self.sync_upload_widgets()
+            return
+        except (OSError, ValueError):
+            self.status.set('无法恢复上传设置，已使用默认项')
+            self.sync_upload_widgets()
+            return
+        self.upload_config = config
+        self.sync_upload_widgets()
+
+    def sync_upload_widgets(self):
+        self.auto_upload.set(self.upload_config.auto_upload)
+        self.upload_baidu.set(self.upload_config.baidu_enabled)
+        self.upload_mobile.set(self.upload_config.mobile_enabled)
+        sub_state = 'normal' if (self.stop is None and self.upload_config.auto_upload) else 'disabled'
+        self.baidu_box.configure(state=sub_state)
+        self.mobile_box.configure(state=sub_state)
+        self.refresh_upload_summary()
+
+    def persist_upload_config(self):
+        try:
+            save_upload_config(self.upload_config, self.upload_file)
+        except (OSError, ValueError) as exc:
+            if self.stop is None:
+                self.status.set(f'无法保存上传设置：{exc}')
+
+    def toggle_auto_upload(self):
+        enabled = bool(self.auto_upload.get())
+        baidu_on = bool(self.upload_baidu.get())
+        mobile_on = bool(self.upload_mobile.get())
+        b_folder = self.upload_config.baidu_folder
+        m_folder = self.upload_config.mobile_folder
+        if enabled:
+            if not baidu_on and not mobile_on:
+                baidu_on = True
+                mobile_on = True
+            if self.upload_config.method == 'folder' and (b_folder is None or m_folder is None):
+                det_b, det_m = detect_default_folders()
+                b_folder = b_folder or det_b
+                m_folder = m_folder or det_m
+        self.upload_config = replace(
+            self.upload_config,
+            auto_upload=enabled,
+            baidu_enabled=baidu_on,
+            mobile_enabled=mobile_on,
+            baidu_folder=b_folder,
+            mobile_folder=m_folder,
+        )
+        self.persist_upload_config()
+        self.sync_upload_widgets()
+        self.refresh_retry_button()
+        if enabled:
+            names = '、'.join(TARGETS[k] for k in self.upload_config.active_targets())
+            self.status.set(f'已开启自动上传（默认上传至：{names}）')
+        else:
+            self.status.set('已关闭自动上传')
+
+    def toggle_upload_targets(self):
+        baidu_on = bool(self.upload_baidu.get())
+        mobile_on = bool(self.upload_mobile.get())
+        auto_on = bool(self.auto_upload.get()) and (baidu_on or mobile_on)
+        self.upload_config = replace(
+            self.upload_config,
+            auto_upload=auto_on,
+            baidu_enabled=baidu_on,
+            mobile_enabled=mobile_on,
+        )
+        self.persist_upload_config()
+        self.sync_upload_widgets()
+        self.refresh_retry_button()
+
+    def refresh_upload_summary(self):
+        method_label = UPLOAD_METHODS[self.upload_config.method]
+        if self.upload_config.active_targets():
+            self.upload_summary.set(f'· {method_label}')
+        else:
+            self.upload_summary.set(f'（未开启 · {method_label}）')
+
+    def pending_upload_targets(self):
+        if self.result is None or not self.result.is_file():
+            return ()
+        return tuple(t for t in self.upload_config.active_targets() if t not in self.uploaded_targets)
+
+    def refresh_retry_button(self):
+        pending = self.pending_upload_targets()
+        if self.stop is None and pending:
+            self.retry_button.configure(
+                state='normal',
+                text='重试上传' if self.last_upload_failed else '上传当前成品',
+            )
+        else:
+            self.retry_button.configure(state='disabled', text='重试上传')
+
+    def open_upload_settings(self):
+        if self.stop is not None:
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title('网盘自动上传设置')
+        dialog.configure(background='#ecf1f7')
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+
+        cfg = self.upload_config
+        det_b, det_m = detect_default_folders()
+        init_b = cfg.baidu_folder or det_b
+        init_m = cfg.mobile_folder or det_m
+        method_var = tk.StringVar(value=UPLOAD_METHODS[cfg.method])
+        baidu_dir_var = tk.StringVar(value=str(init_b) if init_b else '')
+        mobile_dir_var = tk.StringVar(value=str(init_m) if init_m else '')
+        url_var = tk.StringVar(value=cfg.server_url or 'http://127.0.0.1:5244')
+        user_var = tk.StringVar(value=cfg.username)
+        secret_var = tk.StringVar(value=cfg.secret)
+        show_secret = tk.BooleanVar(value=False)
+        baidu_remote_var = tk.StringVar(value=cfg.baidu_remote)
+        mobile_remote_var = tk.StringVar(value=cfg.mobile_remote)
+        as_task_var = tk.BooleanVar(value=cfg.as_task)
+        probe_text = tk.StringVar(value='')
+
+        wrap = ttk.Frame(dialog, style='Shell.TFrame', padding=(18, 15))
+        wrap.pack(fill='both', expand=True)
+
+        card = ttk.Frame(wrap, style='Card.TFrame', padding=(15, 12))
+        card.pack(fill='x')
+
+        mode_row = ttk.Frame(card, style='Card.TFrame')
+        mode_row.pack(fill='x', pady=(0, 10))
+        ttk.Label(mode_row, text='上传通道', style='Section.TLabel').pack(side='left')
+        method_box = ttk.Combobox(mode_row, state='readonly', textvariable=method_var,
+                                  values=tuple(METHOD_LABELS), width=24)
+        method_box.pack(side='left', padx=(12, 0))
+
+        folder_panel = ttk.Frame(card, style='Card.TFrame')
+        remote_panel = ttk.Frame(card, style='Card.TFrame')
+
+        def pick_dir(var, title):
+            chosen = filedialog.askdirectory(parent=dialog, title=title, initialdir=var.get() or None)
+            if chosen:
+                var.set(str(Path(chosen)))
+
+        folder_panel.columnconfigure(1, weight=1)
+        ttk.Label(folder_panel, text='百度网盘备份目录', style='Card.TLabel').grid(row=0, column=0, sticky='w', pady=4)
+        ttk.Entry(folder_panel, textvariable=baidu_dir_var, width=42).grid(row=0, column=1, sticky='ew', padx=(10, 6), pady=4)
+        ttk.Button(folder_panel, text='浏览',
+                   command=lambda: pick_dir(baidu_dir_var, '选择百度网盘自动备份目录')).grid(row=0, column=2, pady=4)
+
+        ttk.Label(folder_panel, text='移动云盘备份目录', style='Card.TLabel').grid(row=1, column=0, sticky='w', pady=4)
+        ttk.Entry(folder_panel, textvariable=mobile_dir_var, width=42).grid(row=1, column=1, sticky='ew', padx=(10, 6), pady=4)
+        ttk.Button(folder_panel, text='浏览',
+                   command=lambda: pick_dir(mobile_dir_var, '选择中国移动云盘自动备份目录')).grid(row=1, column=2, pady=4)
+
+        ttk.Label(
+            folder_panel,
+            text='说明：请在百度网盘 / 移动云盘 PC 客户端开启「自动备份」并指向对应目录。\n'
+                 '同盘采用 NTFS 硬链接秒级投递且不额外占用空间；跨盘写完校验后原子移入，防止抢传半成品。',
+            style='Hint.TLabel',
+            wraplength=540,
+            justify='left',
+        ).grid(row=2, column=0, columnspan=3, sticky='w', pady=(8, 2))
+
+        remote_panel.columnconfigure(1, weight=1)
+        ttk.Label(remote_panel, text='服务地址', style='Card.TLabel').grid(row=0, column=0, sticky='w', pady=4)
+        ttk.Entry(remote_panel, textvariable=url_var, width=44).grid(row=0, column=1, columnspan=2, sticky='ew', padx=(10, 0), pady=4)
+
+        ttk.Label(remote_panel, text='用户名', style='Card.TLabel').grid(row=1, column=0, sticky='w', pady=4)
+        user_entry = ttk.Entry(remote_panel, textvariable=user_var, width=26)
+        user_entry.grid(row=1, column=1, sticky='ew', padx=(10, 6), pady=4)
+        user_hint = ttk.Label(remote_panel, text='填令牌时可留空', style='Hint.TLabel')
+        user_hint.grid(row=1, column=2, sticky='w', pady=4)
+
+        secret_label = ttk.Label(remote_panel, text='令牌 / 密码', style='Card.TLabel')
+        secret_label.grid(row=2, column=0, sticky='w', pady=4)
+        secret_entry = ttk.Entry(remote_panel, textvariable=secret_var, show='•', width=34)
+        secret_entry.grid(row=2, column=1, sticky='ew', padx=(10, 6), pady=4)
+        ttk.Checkbutton(
+            remote_panel, text='显示', variable=show_secret, style='Card.TCheckbutton',
+            command=lambda: secret_entry.configure(show='' if show_secret.get() else '•'),
+        ).grid(row=2, column=2, sticky='w', pady=4)
+
+        ttk.Label(remote_panel, text='百度网盘远端路径', style='Card.TLabel').grid(row=3, column=0, sticky='w', pady=4)
+        ttk.Entry(remote_panel, textvariable=baidu_remote_var, width=44).grid(row=3, column=1, columnspan=2, sticky='ew', padx=(10, 0), pady=4)
+
+        ttk.Label(remote_panel, text='移动云盘远端路径', style='Card.TLabel').grid(row=4, column=0, sticky='w', pady=4)
+        ttk.Entry(remote_panel, textvariable=mobile_remote_var, width=44).grid(row=4, column=1, columnspan=2, sticky='ew', padx=(10, 0), pady=4)
+
+        as_task_box = ttk.Checkbutton(
+            remote_panel,
+            text='交由 OpenList 后台异步上传（As-Task，适合局域网 NAS 挂机）',
+            variable=as_task_var,
+            style='Card.TCheckbutton',
+        )
+        as_task_box.grid(row=5, column=0, columnspan=3, sticky='w', pady=(6, 2))
+
+        def switch_panel(*_):
+            method = METHOD_LABELS[method_var.get()]
+            probe_text.set('')
+            if method == 'folder':
+                remote_panel.pack_forget()
+                folder_panel.pack(fill='x')
+            else:
+                folder_panel.pack_forget()
+                remote_panel.pack(fill='x')
+                if method == 'openlist':
+                    secret_label.configure(text='令牌 / 密码')
+                    user_hint.configure(text='填令牌时可留空')
+                    as_task_box.grid()
+                else:
+                    secret_label.configure(text='密码')
+                    user_hint.configure(text='Basic 认证')
+                    as_task_box.grid_remove()
+
+        method_box.bind('<<ComboboxSelected>>', switch_panel)
+        switch_panel()
+
+        probe_label = ttk.Label(wrap, textvariable=probe_text, style='HeadingStatus.TLabel', wraplength=560)
+        probe_label.pack(anchor='w', pady=(8, 0))
+
+        actions = ttk.Frame(wrap, style='Shell.TFrame')
+        actions.pack(fill='x', pady=(10, 0))
+
+        def build_draft():
+            method = METHOD_LABELS[method_var.get()]
+            b_dir_raw = baidu_dir_var.get().strip()
+            m_dir_raw = mobile_dir_var.get().strip()
+            b_dir = Path(b_dir_raw) if b_dir_raw else None
+            m_dir = Path(m_dir_raw) if m_dir_raw else None
+            if b_dir is not None and not b_dir.is_absolute():
+                raise ValueError('百度网盘备份目录必须为完整绝对路径。')
+            if m_dir is not None and not m_dir.is_absolute():
+                raise ValueError('移动云盘备份目录必须为完整绝对路径。')
+            raw_url = url_var.get().strip().rstrip('/')
+            if method != 'folder' or raw_url:
+                if method != 'folder':
+                    parse_server_url(raw_url)
+                elif raw_url:
+                    try:
+                        parse_server_url(raw_url)
+                    except ValueError:
+                        raw_url = cfg.server_url
+            b_remote = normalize_remote_dir(baidu_remote_var.get() or DEFAULT_REMOTES['baidu'], label='百度网盘远端路径')
+            m_remote = normalize_remote_dir(mobile_remote_var.get() or DEFAULT_REMOTES['mobile'], label='移动云盘远端路径')
+            return UploadConfig(
+                method=method,
+                auto_upload=bool(self.auto_upload.get()),
+                baidu_enabled=bool(self.upload_baidu.get()),
+                mobile_enabled=bool(self.upload_mobile.get()),
+                baidu_folder=b_dir,
+                mobile_folder=m_dir,
+                server_url=raw_url if method != 'folder' else cfg.server_url,
+                username=user_var.get().strip(),
+                secret=secret_var.get(),
+                baidu_remote=b_remote,
+                mobile_remote=m_remote,
+                as_task=bool(as_task_var.get()),
+            )
+
+        test_btn = ttk.Button(actions, text='测试连接')
+        test_btn.pack(side='left')
+
+        def run_probe():
+            try:
+                draft = build_draft()
+            except ValueError as exc:
+                probe_label.configure(foreground='#a22521')
+                probe_text.set(str(exc))
+                return
+            test_btn.configure(state='disabled')
+            probe_label.configure(foreground='#243f5a')
+            probe_text.set('正在检测配置与连接…')
+
+            def worker():
+                try:
+                    targets = draft.selected_targets() or None
+                    msg = test_upload_connection(draft, targets=targets)
+                    ok = True
+                except (OSError, ValueError, UploadError) as exc:
+                    msg = str(exc)
+                    ok = False
+                if dialog.winfo_exists():
+                    dialog.after(0, lambda: finish_probe(ok, msg))
+
+            def finish_probe(ok, msg):
+                if not dialog.winfo_exists():
+                    return
+                test_btn.configure(state='normal')
+                probe_label.configure(foreground='#15693b' if ok else '#a22521')
+                probe_text.set(('✓ ' if ok else '× ') + msg)
+
+            Thread(target=worker, daemon=True).start()
+
+        test_btn.configure(command=run_probe)
+
+        def save_dialog():
+            try:
+                draft = build_draft()
+                if draft.active_targets():
+                    validate_upload_ready(draft, self.destination)
+                save_upload_config(draft, self.upload_file)
+            except (OSError, ValueError) as exc:
+                messagebox.showwarning('上传设置无效', str(exc), parent=dialog)
+                return
+            self.upload_config = draft
+            self.refresh_upload_summary()
+            self.refresh_retry_button()
+            self.status.set('上传设置已加密保存')
+            dialog.destroy()
+
+        ttk.Button(actions, text='保存', style='Primary.TButton', command=save_dialog).pack(side='right')
+        ttk.Button(actions, text='取消', command=dialog.destroy).pack(side='right', padx=(0, 8))
+
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - dialog.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - dialog.winfo_height()) // 2)
+        dialog.geometry(f'+{x}+{y}')
 
     def mode_changed(self, _event):
         self.status.set(('智能 · 难压缩的大文件仅存储', '极速 · 仅存储，文件可能更大',
@@ -246,7 +607,10 @@ class MultiPack:
         self.apply_configuration(state)
         self.schedule_state_save()
         self.result = None
+        self.uploaded_targets.clear()
+        self.last_upload_failed = False
         self.open_button.configure(state='disabled')
+        self.refresh_retry_button()
         self.bar['value'] = 0
         self.status.set('已读取配置存档')
 
@@ -400,35 +764,104 @@ class MultiPack:
         if missing:
             messagebox.showwarning('缺少伪装视频', f'请选择第 {"、".join(missing)} 层的伪装视频。', parent=self.root)
             return
+
+        upload_cfg = self.upload_config
+        if upload_cfg.active_targets():
+            try:
+                validate_upload_ready(upload_cfg, self.destination)
+            except ValueError as exc:
+                messagebox.showwarning('请先完成上传设置', str(exc), parent=self.root)
+                self.open_upload_settings()
+                return
+
         self.flush_state_save()
         stop = self.stop = Event()
+        self.phase = 'pack'
         self.result = None
+        self.uploaded_targets.clear()
+        self.last_upload_failed = False
         self.open_button.configure(state='disabled')
         self.set_running(True)
         self.bar['value'] = 0
         self.status.set('正在检查输入…')
         mode = tuple(MODES)[self.mode.current()]
-        Thread(target=self.run, args=(self.sources, layers, self.destination, stop, mode)).start()
+        Thread(target=self.run, args=(self.sources, layers, self.destination, stop, mode, upload_cfg)).start()
 
-    def run(self, inputs, layers, destination, stop, mode):
+    def retry_upload(self):
+        if self.stop is not None or self.result is None or not self.result.is_file():
+            return
+        targets = self.pending_upload_targets()
+        if not targets:
+            return
+        upload_cfg = self.upload_config
+        try:
+            validate_upload_ready(upload_cfg, self.result, targets=targets)
+        except ValueError as exc:
+            messagebox.showwarning('请先完成上传设置', str(exc), parent=self.root)
+            self.open_upload_settings()
+            return
+        stop = self.stop = Event()
+        self.phase = 'upload'
+        self.last_upload_failed = False
+        self.set_running(True)
+        self.bar['value'] = 0
+        self.status.set('正在准备上传…')
+        Thread(target=self.run_upload_only, args=(self.result, upload_cfg, targets, stop)).start()
+
+    def run(self, inputs, layers, destination, stop, mode, upload_cfg):
         start = time.monotonic()
         try:
             output = create_package(inputs, layers, destination, stop,
                                     lambda *args: self.events.put(('progress', args)), mode=mode)
         except Cancelled as exc:
             self.events.put(('cancelled', str(exc)))
+            return
         except (OSError, ValueError, PackError) as exc:
             self.events.put(('error', str(exc)))
+            return
         except Exception:
             self.events.put(('error', '打包发生异常，请检查输入文件和保存位置。'))
+            return
+
+        pack_elapsed = time.monotonic() - start
+        targets = upload_cfg.active_targets()
+        self.events.put(('packed', (output, pack_elapsed, bool(targets))))
+        if not targets:
+            self.events.put(('done', (output, pack_elapsed, ())))
+            return
+        self._execute_upload(output, upload_cfg, targets, stop, start)
+
+    def run_upload_only(self, output, upload_cfg, targets, stop):
+        self._execute_upload(output, upload_cfg, targets, stop, time.monotonic())
+
+    def _execute_upload(self, output, upload_cfg, targets, stop, started_at):
+        try:
+            done = upload_package(
+                output, upload_cfg, stop,
+                lambda *args: self.events.put(('upload_progress', args)),
+                targets=targets,
+            )
+        except Cancelled as exc:
+            self.events.put(('upload_cancelled', getattr(exc, 'completed', ())))
+        except UploadError as exc:
+            self.events.put(('upload_error', (str(exc), exc.completed)))
+        except Exception as exc:
+            self.events.put(('upload_error', (f'上传发生异常：{exc}', ())))
         else:
-            self.events.put(('done', (output, time.monotonic() - start)))
+            self.events.put(('done', (output, time.monotonic() - started_at, done)))
 
     def set_running(self, running):
         for control, active in self.controls:
             control.configure(state='disabled' if running else active)
+        sub_state = 'disabled' if (running or not self.upload_config.auto_upload) else 'normal'
+        self.baidu_box.configure(state=sub_state)
+        self.mobile_box.configure(state=sub_state)
         self.go.configure(state='disabled' if running else 'normal')
         self.cancel_button.configure(state='normal' if running else 'disabled')
+        if running:
+            self.retry_button.configure(state='disabled')
+        else:
+            self.refresh_retry_button()
 
     def poll(self):
         while True:
@@ -437,24 +870,65 @@ class MultiPack:
             except Empty:
                 break
             if event == 'progress':
-                if not self.stop.is_set():
+                if self.stop is not None and not self.stop.is_set():
                     layer, total, percent, status = detail
                     self.status.set(f'第 {layer}/{total} 层 · {status}')
                     self.bar['value'] = (100 * (layer - 1) + (percent or 0)) / total
                 continue
+            if event == 'packed':
+                output, elapsed, has_upload = detail
+                self.result = output
+                self.open_button.configure(state='normal')
+                if has_upload:
+                    self.phase = 'upload'
+                    self.bar['value'] = 0
+                    self.status.set(f'打包完成（{elapsed:.2f} 秒），正在开始上传…')
+                continue
+            if event == 'upload_progress':
+                if self.stop is not None and not self.stop.is_set():
+                    idx, total, percent, status = detail
+                    self.status.set(f'上传 {idx}/{total} · {status}')
+                    self.bar['value'] = (100 * (idx - 1) + (percent or 0)) / total
+                continue
+
             self.stop = None
+            self.phase = None
             if self.closing:
                 self.root.destroy()
                 return
-            self.set_running(False)
             if event == 'done':
-                self.result, elapsed = detail
+                self.result, elapsed, uploaded = detail
+                self.uploaded_targets.update(uploaded)
+                self.last_upload_failed = False
+                self.set_running(False)
                 self.open_button.configure(state='normal')
-                self.status.set(f'打包完成 · {elapsed:.2f} 秒')
+                if self.uploaded_targets:
+                    names = '、'.join(TARGETS[k] for k in ('baidu', 'mobile') if k in self.uploaded_targets)
+                    self.status.set(f'打包并已上传（{names}） · {elapsed:.2f} 秒')
+                else:
+                    self.status.set(f'打包完成 · {elapsed:.2f} 秒')
                 self.bar['value'] = 100
+            elif event == 'upload_cancelled':
+                self.uploaded_targets.update(detail)
+                self.last_upload_failed = True
+                self.set_running(False)
+                self.status.set('打包已完成 · 上传已取消，可点「重试上传」')
+            elif event == 'upload_error':
+                message, completed = detail
+                self.uploaded_targets.update(completed)
+                self.last_upload_failed = True
+                self.set_running(False)
+                self.status.set('打包已完成 · 上传失败，可点「重试上传」')
+                messagebox.showerror(
+                    '网盘上传未完成',
+                    f'打包成品已保存在本地：\n{self.result}\n\n{message}',
+                    parent=self.root,
+                )
             elif event == 'cancelled':
+                self.set_running(False)
                 self.status.set('已取消')
             else:
+                self.set_running(False)
                 self.status.set('打包失败')
                 messagebox.showerror('打包失败', detail, parent=self.root)
         self.root.after(60, self.poll)
@@ -477,10 +951,12 @@ class MultiPack:
             self.commit_output_name()
             self.flush_state_save()
             self.root.destroy()
-        elif messagebox.askyesno('退出', '取消当前打包并退出吗？', parent=self.root):
-            self.flush_state_save()
-            self.closing = True
-            self.cancel()
+        else:
+            prompt = '取消当前上传并退出吗？（已生成的本地打包文件会保留）' if self.phase == 'upload' else '取消当前打包并退出吗？'
+            if messagebox.askyesno('退出', prompt, parent=self.root):
+                self.flush_state_save()
+                self.closing = True
+                self.cancel()
 
     def flush_state_save(self):
         if self.state_timer is not None:
