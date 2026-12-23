@@ -2,9 +2,9 @@
 
 面向 Windows 的**多层嵌套压缩包与加密容器自动解压工具**。支持自动探测文件头、智能切出内嵌压缩数据、多解压引擎自动切换、DPAPI 加密密码记忆、双布局界面与多套主题。
 
-## Windows 4.0.0
+## Windows 4.0.1
 
-[下载正式版](https://github.com/jigongke/MultiExtract/releases/tag/v4.0.0) · [使用与构建说明](native/README.md)
+[下载正式版](https://github.com/jigongke/MultiExtract/releases/tag/v4.0.1) · [使用与构建说明](native/README.md)
 
 新版采用 C++20 和 Qt 6，提供 Windows x64 单文件版和便携版。展开「输出选项 → ENC 暂存」可以自动管理内存、自定义共享上限或仅使用磁盘。上限针对 ENC 内部 ZIP，后续解压层和最终文件仍需要磁盘空间。
 

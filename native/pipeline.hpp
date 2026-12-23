@@ -146,7 +146,7 @@ inline void Task::execute() {
     S stem = info.completeBaseName().left(90) + "_解压";
     S root = uuidFolder(p.root, stem);
     output = root;
-    note("破壳解压 · C++ 4.0.0\n任务 " + info.fileName() + "\n工作目录 " + root);
+    note("破壳解压 · C++ 4.0.1\n任务 " + info.fileName() + "\n工作目录 " + root);
     Paths layers, produced;
     S file = p.source;
     for (int i = 0; i < p.formats.size(); i++) {
@@ -239,7 +239,7 @@ inline void Task::execute() {
             if (reparse(src))
                 throw S("拒绝移动链接");
             if (p.jpg && item.isFile() && Paths{"jpg", "jpeg"}.contains(suffix(src))) {
-                if (!QFile::remove(src))
+                if (!removeFileWin(src))
                     throw S("无法清理顶层 JPG");
                 hashes.remove(name);
                 note("已按设置移除顶层图片 " + name);
@@ -248,18 +248,18 @@ inline void Task::execute() {
             if (p.target.isEmpty() && !dirs)
                 continue;
             tick("整理最终输出", 0);
-            S dst = target + "/" + name;
-            // MoveFile never replaces an existing Windows file. Copy cross-volume
-            // outputs into a private sibling first, then publish with the same rule.
+            S dst;
+            // MoveFileExW(..., 0) never replaces an existing target and returns
+            // ERROR_NOT_SAME_DEVICE for both files and directories across volumes.
             auto publish = [&](S from) {
+                dst = target + "/" + name;
                 for (int i = 1;; ++i) {
-                    check();
-                    if (MoveFileW(wide(longPath(from)), wide(longPath(dst))))
+                    DWORD err = tryMove(from, dst);
+                    if (err == ERROR_SUCCESS)
                         return true;
-                    DWORD err = GetLastError();
                     if (err == ERROR_NOT_SAME_DEVICE)
                         return false;
-                    if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS && !QFileInfo::exists(dst))
+                    if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS && !existsWin(dst))
                         throw S("移动失败，系统错误 ") + S::number(err);
                     if (i > 10000)
                         throw S("同名目标过多");
@@ -274,7 +274,8 @@ inline void Task::execute() {
                 if (item.isFile())
                     copy(src, temp);
                 else {
-                    QDir().mkdir(temp);
+                    if (!QDir().mkpath(temp))
+                        throw S("复制目录失败");
                     QDirIterator it(src,
                                     QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System,
                                     QDirIterator::Subdirectories);
@@ -286,8 +287,11 @@ inline void Task::execute() {
                         if (it.fileInfo().isDir()) {
                             if (!QDir().mkpath(to))
                                 throw S("复制目录失败");
-                        } else
+                        } else {
+                            if (!QDir().mkpath(QFileInfo(to).absolutePath()))
+                                throw S("复制目录失败");
                             copy(old, to);
+                        }
                     }
                 }
                 if (!publish(temp))
@@ -313,15 +317,15 @@ inline void Task::execute() {
     check();
     for (auto key : copied) {
         S old = finalDir + "/" + key;
-        if (QFileInfo::exists(old) && !reparse(old)) {
-            if (!(QFileInfo(old).isDir() ? QDir(old).removeRecursively() : QFile::remove(old)))
+        if (existsWin(old) && !reparse(old)) {
+            if (!(QFileInfo(old).isDir() ? removeTreeWin(old) : removeFileWin(old)))
                 note("未能清理复制源 " + old);
         }
     }
     QDir().rmdir(finalDir);
     if (p.keep)
         for (auto old : layers)
-            if (old != finalDir && !reparse(old) && !QDir(old).removeRecursively())
+            if (old != finalDir && !reparse(old) && !removeTreeWin(old))
                 note("未能清理 " + old);
     if (output != root)
         QDir().rmdir(root);

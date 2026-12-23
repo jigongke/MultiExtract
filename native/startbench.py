@@ -8,8 +8,8 @@ sys.path.insert(0,str(repo.parent))
 os.environ['MULTIEXTRACT_ACCEPTANCE_CHECKOUT']=repo.name
 from accept_multiextract import TestDesktop,wait_exit
 
-program='MultiExtract-4.0.0-x64.exe'
-apps={'before':repo/'dist/Baseline'/program,'after':repo.parent.parent/'outputs/v4.0.0'/program,
+program='MultiExtract-4.0.1-x64.exe'
+apps={'before':repo/'dist/Baseline'/program,'after':repo.parent.parent/'outputs/v4.0.1'/program,
       'portable':repo/'dist/Native/MultiExtract.exe'}
 times={key:[] for key in apps}
 desktop=TestDesktop()

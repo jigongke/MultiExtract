@@ -18,7 +18,7 @@ shutil.copyfile(here/'portable.cpp',work/'portable.cpp')
 shutil.copyfile(here.parent/'assets/app.ico',work/'app.ico')
 rc=[(here/'app.rc').read_text('utf-8-sig').replace('../assets/','')]
 header=['struct Item{int number; const wchar_t* name; unsigned long size;};','constexpr Item payload[]={']
-with zipfile.ZipFile(out/'MultiExtract-4.0.0-Portable.zip','w',zipfile.ZIP_DEFLATED) as package:
+with zipfile.ZipFile(out/'MultiExtract-4.0.1-Portable.zip','w',zipfile.ZIP_DEFLATED) as package:
  for n,name in enumerate(files,101):
   data=(src/name).read_bytes()
   package.writestr('MultiExtract/'+name,data)

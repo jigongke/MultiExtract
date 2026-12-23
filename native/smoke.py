@@ -6,7 +6,7 @@ sys.path.insert(0,str(repo.parent))
 os.environ['MULTIEXTRACT_ACCEPTANCE_CHECKOUT']=repo.name
 from accept_multiextract import TestDesktop,wait_exit,until,PasswordKeeper
 from unittest.mock import patch
-exe=repo.parent.parent/'outputs/v4.0.0/MultiExtract-4.0.0-x64.exe'
+exe=Path(os.environ.get('ME_SMOKE_EXE',repo.parent.parent/'outputs/v4.0.1/MultiExtract-4.0.1-x64.exe'))
 with tempfile.TemporaryDirectory(dir=repo/'dist') as tmp:
  d=Path(tmp)
  legacy=d/'MultiExtract'

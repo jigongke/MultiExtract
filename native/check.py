@@ -3,16 +3,19 @@ from pathlib import Path
 root=Path(__file__).resolve().parent
 app=root.parent/'dist/Native/check.exe'
 seven='C:/Program Files/7-Zip/7z.exe'
-def run(path,engine,pw,expected=True,content=None):
+def run(path,engine,pw,expected=True,content=None,target=None):
  with tempfile.TemporaryDirectory(dir=root) as tmp:
-  r=subprocess.run([app,path,engine,tmp],env={**os.environ,'QT_QPA_PLATFORM':'offscreen','ME_TEST':pw},timeout=360)
+  cmd=[app,path,engine,tmp]+([str(target)] if target else [])
+  r=subprocess.run(cmd,env={**os.environ,'QT_QPA_PLATFORM':'offscreen','ME_TEST':pw},timeout=360)
   log=(Path(tmp)/'result.txt').read_text('utf8')
   print(path.name,engine,r.returncode,[s for s in log.splitlines() if 'SHA-256' in s or 'ERR_' in s or '引擎 ·' in s],flush=True)
   assert (r.returncode==0)==expected
+  out=Path(target) if target else Path(tmp)/'final'
   if content is not None:
-   files=[f for f in (Path(tmp)/'final').rglob('*') if f.is_file()]
+   files=[f for f in out.rglob('*') if f.is_file()]
    assert len(files)==1 and files[0].read_bytes()==content
-  elif expected and path.suffix!='.enc':assert (Path(tmp)/'final/file.txt').read_bytes()==b'hello'
+  elif expected and path.suffix!='.enc':
+   assert ((out/'file.txt') if (out/'file.txt').exists() else (out/'folder/file.txt')).read_bytes()==b'hello'
 if len(sys.argv)>1:
  run(Path(sys.argv[1]),'7zip',os.environ['ME_SAMPLE'])
 else:
@@ -43,3 +46,14 @@ else:
   (p/'volume.zip.001').write_bytes(raw[:60])
   (p/'volume.zip.002').write_bytes(raw[60:])
   run(p/'volume.zip.001','7zip','')
+  (p/'folder').mkdir();(p/'folder/file.txt').write_bytes(b'hello')
+  subprocess.run([seven,'a','dir.7z','folder'],cwd=p,check=True,stdout=subprocess.DEVNULL)
+  cur=root.drive.upper()
+  for drv in ['D:','E:','F:','U:']:
+   if drv!=cur and Path(drv+'/').exists():
+    try:
+     with tempfile.TemporaryDirectory(dir=drv+'/') as xvol:
+      run(p/'dir.7z','7zip','',target=Path(xvol)/'final')
+     break
+    except PermissionError:
+     pass

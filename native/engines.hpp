@@ -207,6 +207,23 @@ inline int Task::run(S exe, Paths args, S cwd, S secret, qint64 expected, bool p
     }
     return rc;
 }
+inline DWORD Task::tryMove(S from, S to) {
+    S src = longPath(from), dst = longPath(to);
+    static constexpr int delays[] = {15, 30, 60, 100, 150, 200, 250, 300, 350, 400};
+    for (int attempt = 0;; ++attempt) {
+        check();
+        if (MoveFileExW(wide(src), wide(dst), 0))
+            return ERROR_SUCCESS;
+        DWORD err = GetLastError();
+        if (err == ERROR_NOT_SAME_DEVICE || err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS ||
+            existsWin(to))
+            return err;
+        if ((err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) ||
+            attempt >= int(std::size(delays)))
+            return err;
+        QThread::msleep(delays[attempt]);
+    }
+}
 inline void Task::copy(S src, S dst, qint64 offset) {
     QFile in(src), out(dst);
     if (!in.open(QIODevice::ReadOnly) || !in.seek(offset) ||
@@ -251,8 +268,7 @@ inline void Task::unpack(S file, S folder, S fmt, S pw, qint64 offset) {
     auto ready = [&] {
         if (files(dest).isEmpty())
             return false;
-        check();
-        if (!QDir().rename(dest, folder))
+        if (tryMove(dest, folder) != ERROR_SUCCESS)
             throw S("暂存目录无法转为正式输出");
         return true;
     };

@@ -71,9 +71,39 @@ inline S longPath(S p) {
         return native;
     return native.startsWith("\\\\") ? "\\\\?\\UNC\\" + native.mid(2) : "\\\\?\\" + native;
 }
+inline bool existsWin(S p) {
+    return GetFileAttributesW(wide(longPath(p))) != INVALID_FILE_ATTRIBUTES;
+}
 inline bool reparse(S p) {
     DWORD flags = GetFileAttributesW(wide(longPath(p)));
     return flags == INVALID_FILE_ATTRIBUTES || (flags & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+inline bool removeFileWin(S p) {
+    S lp = longPath(p);
+    DWORD flags = GetFileAttributesW(wide(lp));
+    if (flags == INVALID_FILE_ATTRIBUTES || (flags & FILE_ATTRIBUTE_REPARSE_POINT))
+        return false;
+    if (flags & FILE_ATTRIBUTE_READONLY)
+        SetFileAttributesW(wide(lp), flags & ~FILE_ATTRIBUTE_READONLY);
+    return DeleteFileW(wide(lp));
+}
+inline bool removeTreeWin(S dir) {
+    if (reparse(dir))
+        return false;
+    QDirIterator it(dir, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        S p = it.next(), lp = longPath(p);
+        DWORD flags = GetFileAttributesW(wide(lp));
+        if (flags != INVALID_FILE_ATTRIBUTES && !(flags & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            (flags & FILE_ATTRIBUTE_READONLY))
+            SetFileAttributesW(wide(lp), flags & ~FILE_ATTRIBUTE_READONLY);
+    }
+    S lp = longPath(dir);
+    DWORD flags = GetFileAttributesW(wide(lp));
+    if (flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesW(wide(lp), flags & ~FILE_ATTRIBUTE_READONLY);
+    return QDir(dir).removeRecursively();
 }
 inline B protect(B b, bool enc) {
     DATA_BLOB in{DWORD(b.size()), (BYTE *)b.data()}, out{};
@@ -368,6 +398,7 @@ struct Task {
     void unpack(S file, S folder, S fmt, S pw, qint64 offset);
     void work();
     void execute();
+    DWORD tryMove(S from, S to);
     void copy(S src, S dst, qint64 offset = 0);
     Paths files(S dir);
     S next(Paths list);

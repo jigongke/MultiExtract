@@ -124,7 +124,7 @@ class Window : public QMainWindow {
         base->loadBackground(name == "image" ? cfg["custom_image"].toString() : S());
     }
     Window(bool test = false) : testing(test) {
-        setWindowTitle("破壳解压   ·   MultiExtract  4.0.0");
+        setWindowTitle("破壳解压   ·   MultiExtract  4.0.1");
         setWindowIcon(QIcon(appDir() + "/app.png"));
         setAcceptDrops(true);
         pool.setMaxThreadCount(2);
@@ -145,7 +145,7 @@ class Window : public QMainWindow {
         auto names = new QVBoxLayout;
         names->setSpacing(0);
         names->addWidget(label("破壳解压", "brand"));
-        names->addWidget(label("MultiExtract    4.0.0", "muted"));
+        names->addWidget(label("MultiExtract    4.0.1", "muted"));
         brand->addLayout(names, 1);
         sidebar->addSpacing(13);
         button(sidebar, "＋   选择文件", [this] { choose(); }, "action");
@@ -1181,7 +1181,7 @@ class Window : public QMainWindow {
         auto r = request(github ? "https://api.github.com/repos/jigongke/MultiExtract/releases/latest" : "https://hk1.jegongke.top:9443/api/v1/update");
         connect(r, &QNetworkReply::finished, this, [=, this] {
             J response = QJsonDocument::fromJson(r->readAll()).object();
-            if (!github && (r->error() || QVersionNumber::fromString(response["release"].toObject()["version"].toString()) < QVersionNumber(4, 0, 0))) {
+            if (!github && (r->error() || QVersionNumber::fromString(response["release"].toObject()["version"].toString()) < QVersionNumber(4, 0, 1))) {
                 checkUpdate(interactive, true);
                 return;
             }
@@ -1204,12 +1204,12 @@ class Window : public QMainWindow {
                 return;
             }
             link = url;
-            if (QVersionNumber::fromString(version) < QVersionNumber(4, 0, 0)) {
+            if (QVersionNumber::fromString(version) < QVersionNumber(4, 0, 1)) {
                 if (interactive) message("当前已是最新版本");
                 return;
             }
             notes = value["notes"].toString().left(3000);
-            if (QVersionNumber::fromString(version) > QVersionNumber(4, 0, 0))
+            if (QVersionNumber::fromString(version) > QVersionNumber(4, 0, 1))
                 announce("正式版 " + version + " 已发布，点击「帮助与更新」查看。");
             if (interactive && ask("最新正式版 " + version + "\n\n" + notes + "\n\n打开 GitHub 发布页？"))
                 QDesktopServices::openUrl(QUrl(link));
@@ -1255,7 +1255,7 @@ class Window : public QMainWindow {
                 message("请填写 1 至 4000 字的问题描述");
                 return;
             }
-            J data{{"id", reportId}, {"description", text}, {"version", "4.0.0"}};
+            J data{{"id", reportId}, {"description", text}, {"version", "4.0.1"}};
             if (err->isChecked())
                 data["error"] = code;
             if (attach->isChecked())
@@ -1282,7 +1282,7 @@ class Window : public QMainWindow {
         QDialog d(this);
         d.setWindowTitle("帮助与更新");
         auto l = panel(&d, 25);
-        l->addWidget(label("破壳解压   /   4.0.0 正式版", "title"));
+        l->addWidget(label("破壳解压   /   4.0.1 正式版", "title"));
         l->addWidget(label(
             "Ctrl+O  添加文件      Ctrl+Enter  开始      Esc  取消当前任务\nCtrl+,  设置      Delete  "
             "移除任务记录      Ctrl+Q  "
